@@ -1,0 +1,9 @@
+atlas-find
+*.o
+*.bin
+*.swp
+*~
+*.tar.gz
+*.pkg.tar.*
+packaging/aur/src/
+packaging/aur/pkg/

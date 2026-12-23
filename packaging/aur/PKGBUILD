@@ -1,0 +1,41 @@
+# Maintainer: Aariz-Kurotsuki <blackshores.org@gmail.com>
+#
+# Local release tarball (deterministic; regenerated from the project tree):
+#   tar -C /tmp/af-pkg-src --sort=name --mtime='2026-12-23 00:00:00 UTC' \
+#       --owner=0 --group=0 --numeric-owner -cf - atlas-find-0.4.0 \
+#     | gzip -n -9 > atlas-find-0.4.0.tar.gz
+# where /tmp/af-pkg-src/atlas-find-0.4.0 contains src/atlas_find.c,
+# Makefile, README.md, LICENSE, atlas-find.1, .gitignore and docs/.
+#
+# Local build/validation:
+#   cp atlas-find-0.4.0.tar.gz PKGBUILD /tmp/af-pkg/ && cd /tmp/af-pkg
+#   makepkg -f
+#
+# Before publishing to the AUR, either upload this tarball together with the
+# PKGBUILD or switch source to the published tag archive and refresh
+# sha256sums with `updpkgsums`/`makepkg -g`:
+#   source=("https://github.com/Aariz-Kurotsuki/atlas-find/archive/refs/tags/v$pkgver.tar.gz")
+#   sha256sums=('...')
+
+pkgname=atlas-find
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="Compact, fast filename index for the ATLAS constellation"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Aariz-Kurotsuki/atlas-find"
+license=('MIT')
+depends=('glibc' 'zstd')
+makedepends=('pkgconf')
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('33e61b0e2f6421851c7328ef508939604a6f5544da53eab3752d92dbe76573b1')
+
+build() {
+  cd "$pkgname-$pkgver"
+  make PREFIX=/usr
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  make PREFIX=/usr DESTDIR="$pkgdir" install
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

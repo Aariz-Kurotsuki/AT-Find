@@ -1,0 +1,212 @@
+.TH ATLAS-FIND 1 "2026-12-24" "atlas-find 0.4.0" "User Commands"
+.SH NAME
+atlas-find \- compact, fast filename index for the ATLAS constellation
+.SH SYNOPSIS
+.B atlas-find
+[\fIOPTIONS\fR] \fIPATTERN\fR
+.br
+.B atlas-find
+\fB\-\-build\fR [\fIDIRECTORY\fR]
+.br
+.B atlas-find
+\fB\-\-refresh\fR [\fIDIRECTORY\fR]
+.br
+.B atlas-find
+\fB\-\-status\fR [\fB\-\-json\fR]
+.SH DESCRIPTION
+.B atlas-find
+searches a user-owned mmap-able index of file and directory names under a
+root directory (the current user's home by default).
+Patterns are matched against the basename.
+Wildcards
+.BR * ,
+.BR ? ,
+.BR [abc] ,
+.BR [a-z] ,
+and
+.B [!abc]
+are supported; without a wildcard the pattern is a substring match with
+smart case (case-insensitive unless the pattern contains an uppercase letter).
+.PP
+The index stores deduplicated, sorted, front-coded names and CSR-packed
+occurrences.
+Optional zstd compression is selected per build profile.
+Missing, stale, or corrupt indexes fall back to a bounded direct
+.BR getdents64 (2)
+walk.
+.SH OPTIONS
+.TP
+.BR \-i ", " \-\-ignore-case
+Force case-insensitive matching.
+.TP
+.BR \-s ", " \-\-case-sensitive
+Force case-sensitive matching.
+.TP
+.BR \-e ", " \-\-exact
+Match the complete basename, using a binary search of the sorted name
+dictionary.
+.TP
+.B \-\-count
+Print only the number of matching entries.
+.TP
+.B \-\-json
+Print results as a JSON array (query) or index status as a JSON object
+(with
+.BR \-\-status ).
+.TP
+.B \-\-no-index
+Walk the directory tree directly instead of using the index.
+.TP
+.BI \-\-index " FILE"
+Use
+.I FILE
+instead of the default index path.
+.TP
+.BI \-\-root " DIR"
+Root directory for direct walks and index-fallback walks.
+.TP
+.BI \-\-profile " NAME"
+Build profile:
+.BR fast " (uncompressed),"
+.BR hybrid " (zstd directories and occurrences, default),"
+or
+.BR compact " (zstd all sections)."
+During
+.BR \-\-refresh ,
+an explicit profile that differs from the existing index forces a full
+rebuild.
+.TP
+.BR \-q ", " \-\-quiet
+Suppress build/refresh progress output.
+.TP
+.BR \-h ", " \-\-help
+Show usage.
+.TP
+.BR \-v ", " \-\-version
+Print the version.
+.TP
+.BR \-\-build ", " \-\-rebuild
+Always perform a full index build.
+The optional
+.I DIRECTORY
+argument selects the root (default: home), or
+.B \-\-root
+may be used.
+.TP
+.B \-\-refresh
+Incrementally refresh the index from per-directory
+.BR dev ,
+.BR mtime ,
+and
+.B ctime
+metadata stored in the sidecar
+.IR index.bin.meta .
+Unchanged directories are reused; changed directories are rescanned and the
+index is rewritten atomically.
+If nothing changed, no files are rewritten.
+A missing, corrupt, or mismatched sidecar, or an incompatible index format,
+falls back to a full build.
+.TP
+.B \-\-status
+Print information about the index (root, format, profile, counts, size).
+Returns nonzero if the index is missing or invalid.
+.SH INDEX FORMAT
+The on-disk format is version 4:
+a header, root path, block directory with per-block checksums, directory
+table, name-offset table, occurrence table, and front-coded name blocks
+(512 names per block).
+Each section and each name block carries a 64-bit non-cryptographic integrity
+checksum intended to detect accidental corruption; checksums are verified
+lazily before the data is used.
+The sidecar
+.I index.bin.meta
+carries its own payload checksum and index identity.
+These checksums are not a cryptographic authentication mechanism.
+.PP
+Compressed sections are validated with their zstd frame size and content
+size before allocation.
+Raw and compressed sections are checksummed on disk.
+.PP
+The index's own cache directory contents are excluded from indexing so that
+refreshing does not continuously dirty the tree; the directory entry itself
+remains visible.
+If the index directory is the walk root, this exclusion is disabled.
+.SH FILES
+.TP
+.I $ATLAS_FIND_INDEX
+Explicit index path, if set.
+.TP
+.I $XDG_CACHE_HOME/atlas-find/index.bin
+Default index when
+.B XDG_CACHE_HOME
+is set.
+.TP
+.I ~/.cache/atlas-find/index.bin
+Default index otherwise.
+.TP
+.I index.bin.meta
+Refresh sidecar next to the index.
+.TP
+.I status.json
+Status file next to the index, published for other ATLAS constellation nodes
+and statusline consumers.
+.SH ENVIRONMENT
+.TP
+.B HOME
+Default root directory and fallback for the cache path.
+.TP
+.B XDG_CACHE_HOME
+Base directory for the default index when
+.B ATLAS_FIND_INDEX
+is unset.
+.TP
+.B ATLAS_FIND_INDEX
+Overrides the default index path.
+.SH EXIT STATUS
+.TP
+.B 0
+Success (including no matches).
+.TP
+.B 1
+No valid index for
+.BR \-\-status ,
+or corrupt index data encountered while answering a query.
+.TP
+.B 2
+Invalid command-line usage.
+.SH EXAMPLES
+.TP
+.EX
+atlas-find --build ~
+.EE
+Build the default hybrid index for the home directory.
+.TP
+.EX
+atlas-find --refresh ~
+.EE
+Incrementally refresh the home index.
+.TP
+.EX
+atlas-find '*.desktop'
+atlas-find -i atlas
+atlas-find --exact atlas_find.c
+atlas-find --count '*.c'
+atlas-find --json '*.desktop'
+.EE
+Query the index.
+.TP
+.EX
+atlas-find --status --json
+.EE
+Print index metadata for statusline or constellation integration.
+.SH NOTES
+Query scanning is single-threaded.
+The index is a snapshot: run
+.B \-\-refresh
+manually or from a hook/schedule.
+Pattern matching is on basenames only and does not search file contents.
+.SH SEE ALSO
+.BR find (1),
+.BR fd (1),
+.BR plocate (1),
+.BR zstd (1)

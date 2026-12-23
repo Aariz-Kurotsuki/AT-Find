@@ -1,0 +1,129 @@
+# atlas-find
+
+A small, fast, safe filename index for Linux — part of the ATLAS constellation.
+Written in C (single file; libc, optional libzstd).
+
+## Why
+
+`find` on a 1.44M-file home directory costs seconds warm and over a minute cold;
+`fd` cuts wall time but burns ~2× CPU; `plocate` is instant but its system index
+contained **zero** `/home/artix` entries. `atlas-find` keeps a user-owned,
+mmap-able index of your home: wildcard/name searches take ~29 ms, exact lookups
+~1 ms, the index is ~12 MB, and there is no daemon.
+
+## Build & install
+
+```sh
+make                          # uses libzstd (pkg-config) when present
+make NO_ZSTD=1                # dependency-free build (uncompressed index)
+make install                  # ~/.local/bin/atlas-find + man page under ~/.local/share/man/man1
+man atlas-find                # manual page (source: atlas-find.1)
+```
+
+Local Arch packaging files live in `packaging/aur/` (`PKGBUILD` + source tarball
+instructions); see the comments there.
+
+## Use
+
+```sh
+atlas-find --build ~           # full build of index (default: $HOME)
+atlas-find --refresh ~         # incremental refresh; rewrites only if something changed
+atlas-find --build ~ --profile compact   # fast | hybrid (default) | compact
+atlas-find '*.desktop'         # wildcard on basename
+atlas-find -i atlas            # case-insensitive substring
+atlas-find --exact atlas_find.c  # binary-searched exact filename lookup
+atlas-find --count '*.c'       # number of matches
+atlas-find --json '*.desktop'  # JSON array of paths
+atlas-find --no-index '*.c'    # direct getdents64 walk (no index)
+atlas-find --status --json     # index info for statusline/other nodes
+```
+
+Default index: `$ATLAS_FIND_INDEX`, else `$XDG_CACHE_HOME/atlas-find/index.bin`,
+else `~/.cache/atlas-find/index.bin`.
+
+Patterns match the basename: `* ? [abc] [a-z] [!abc]`, or substring when no
+wildcard (smart-case). Missing or corrupt index falls back to a bounded direct
+walk; header bounds and every string/name access are checked.
+
+## Safety & performance
+
+- `getdents64` only; one `stat` per directory, never per file.
+- Atomic swap (`tmp` → `fsync` → `rename`); old index stays valid on failure.
+- Bounded reads on mmap; truncated/corrupt index is rejected and ignored.
+- v4 integrity checksums: the header stores 64-bit checksums for the root path,
+  block directory, directory table, name offsets and occurrences; every front-coded
+  name block has its own checksum. Root and block directory are verified at open;
+  other sections and name blocks are verified lazily on first access (verified
+  blocks are cached per process). Compressed sections are checksummed over their
+  on-disk compressed frame. The refresh sidecar (version 2, magic `ATLSFM02`)
+  checksums its payload and is verified before use.
+- Unreadable directories are skipped and counted (stored as empty with metadata so
+  refresh is stable until their permissions change).
+- **Incremental `--refresh`:** a validated `index.bin.meta` sidecar stores per-dir
+  `dev`/`mtime`/`ctime` (32 B, optionally zstd-compressed) plus index identity.
+  Unchanged dirs are reused, changed dirs rescanned and their old occurrences
+  dropped. No changes = `index up to date` with **no rewrite** (65 ms on `/usr`,
+  index+meta untouched); a partial change rebuilds atomically and preserves the
+  current profile unless `--profile` names a different one (then full build).
+  Missing/corrupt/mismatched sidecar falls back to a full build.
+- The index's own cache directory contents are skipped via a sentinel (the dir entry
+  itself stays indexed) so refresh writes don't make it dirty forever; ignored
+  entirely when the index lives in the root itself.
+- `--build`/`--rebuild` always do a full build; `--refresh` is the incremental path.
+- Path output uses a lazily built, bounded directory-path cache (64 MB cap), so
+  broad wildcards stay linear: home `*` count 0.19 s, all 1.7M paths 2.85 s.
+- v4 format: basenames deduplicated, sorted and front-coded in 512-name restart
+  blocks; occurrences stored CSR-packed (4 bytes each); exact lookups binary-search
+  the dictionary (no hash table on disk). Checksum metadata costs only 40 bytes in
+  the header plus 8 bytes per name block (~8.4 KB on home, ~3.4 KB on `/usr`).
+- Three profiles (`--profile`, zstd level 6):
+  - **hybrid** (default): raw names + name offsets, zstd dirs + occurrences.
+    **12.41 MiB (13.01 MB)** for `/home/artix` (1,726,921 entries, 539,367 unique
+    names, 128,214 dirs, **~7.5 B/entry**; sidecar 677 KB); **3.76 MB** for `/usr`
+    (462,173 entries, sidecar 159 KB); RSS ~13 MB (9 MB for no-change refresh).
+    Warm scans and exact counts run at fast-profile speed; only printing paths pays
+    to inflate the occurrence table (~20–30 ms).
+  - **fast** (raw / `NO_ZSTD=1`): same layout, **~18.19 MB** home, **5.42 MB**
+    `/usr` (v3 sizes + checksum metadata); fastest path printing, ~3× slower cold
+    reads than hybrid.
+  - **compact**: zstd names, offsets, dirs and occurrences; **~7.36 MB** home
+    (4.5 B/entry), **~2.01 MB** `/usr`; smallest and fastest cold reads, but full
+    scans cost ~65 ms (names inflate on every query).
+- Compressed sections are validated (checksum + zstd frame size + content size)
+  before allocation and loaded lazily on first use with a reused `ZSTD_DCtx`.
+- `NO_ZSTD=1` builds the raw `fast` layout (v4) and rejects compressed indexes
+  cleanly (direct-walk fallback); the zstd build reads both raw and compressed v4
+  indexes. Older v2/v3 indexes are rejected and fall back to a direct walk until
+  rebuilt with `--build`.
+
+See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for measured comparisons against
+`find`, `fd`, `rg`, and `plocate`.
+
+## Integration (ATLAS constellation)
+
+- **Publishes:** `status.json` next to the index (`profile`, `compressed`,
+  `entries`, `dirs`, `names`, `blocks`, `index_bytes`, `build_ms`, `generation`)
+  and `atlas-find --status --json`.
+- **Consumes:** root path and optional future frecency hints from shell/zoxide.
+- **Hook for other nodes:** call `atlas-find --json PATTERN` or read
+  `status.json`; both work without `atlas-find` running and with no daemon.
+- If the index is missing, all nodes still work; queries fall back to a walk.
+
+## Limitations / next
+
+- Refresh is directory-metadata based (`dev` + `mtime` + `ctime`); it never reads
+  file contents. Any changed directory triggers a full index rewrite (still atomic):
+  ~1.7 s warm on live home, 64 ms when nothing changed on stable `/usr`. Live home
+  drifts constantly (browser/session/cache files), so `up to date` is rare there.
+- Files placed inside the index's own directory are intentionally excluded from the
+  index (cache dir); set `ATLAS_FIND_INDEX` elsewhere if you need them searchable.
+- Query is single-threaded; the default hybrid layout pays occurrence inflation
+  only when paths are printed, and compact pays name inflation on every scan.
+- Index is a snapshot; run `--refresh` manually or from a hook/schedule.
+- Checksums are 64-bit non-cryptographic integrity checks for accidental
+  corruption, not tamper protection. Verification is lazy: sections are verified
+  before use and name blocks as decoded, so damage in a section you never touch
+  may not be noticed until a later query or refresh.
+- Format v4 is not backward-compatible with v2/v3 indexes; run `--build` once after
+  upgrading. Sidecar corruption is caught by its payload checksum and identity
+  checks and falls back to a full rebuild.
