@@ -1,4 +1,4 @@
-.TH ATLAS-FIND 1 "2026-12-24" "atlas-find 0.4.0" "User Commands"
+.TH ATLAS-FIND 1 "2026-12-24" "atlas-find 0.5.0" "User Commands"
 .SH NAME
 atlas-find \- compact, fast filename index for the ATLAS constellation
 .SH SYNOPSIS
@@ -17,7 +17,7 @@ atlas-find \- compact, fast filename index for the ATLAS constellation
 .B atlas-find
 searches a user-owned mmap-able index of file and directory names under a
 root directory (the current user's home by default).
-Patterns are matched against the basename.
+Patterns are matched against the basename by default.
 Wildcards
 .BR * ,
 .BR ? ,
@@ -27,6 +27,11 @@ and
 .B [!abc]
 are supported; without a wildcard the pattern is a substring match with
 smart case (case-insensitive unless the pattern contains an uppercase letter).
+.B \-\-regex
+selects POSIX extended regular expressions instead (smart case ignores escaped
+characters when deciding case), and
+.B \-\-path
+matches the full path rather than the basename.
 .PP
 The index stores deduplicated, sorted, front-coded names and CSR-packed
 occurrences.
@@ -45,6 +50,51 @@ Force case-sensitive matching.
 .BR \-e ", " \-\-exact
 Match the complete basename, using a binary search of the sorted name
 dictionary.
+.TP
+.BR \-r ", " \-\-regex
+Interpret the pattern as a POSIX extended regular expression.
+Cannot be combined with
+.BR \-\-exact .
+.TP
+.BR \-p ", " \-\-path
+Match against the full path instead of the basename; wildcards may span
+directory separators.
+Cannot be combined with
+.BR \-\-exact .
+.TP
+.BR \-t ", " \-\-type " TYPES"
+Only match entries whose type is listed.
+.I TYPES
+is comma-separated or the option may be repeated:
+.B f
+file,
+.B d
+directory,
+.B l
+symlink,
+.B p
+FIFO,
+.B s
+socket,
+.B c
+character device,
+.B b
+block device,
+.B a
+any; long names such as
+.BR file ", " dir ", " link " and " socket
+are also accepted.
+Uses the type already stored in the index.
+.TP
+.BR \-0 ", " \-\-null
+Terminate printed paths with NUL instead of newline.
+Incompatible with
+.BR \-\-json .
+.TP
+.BR \-l ", " \-\-limit " N"
+Stop after
+.I N
+matches (0 means unlimited).
 .TP
 .B \-\-count
 Print only the number of matching entries.
@@ -190,9 +240,17 @@ Incrementally refresh the home index.
 atlas-find '*.desktop'
 atlas-find -i atlas
 atlas-find --exact atlas_find.c
+atlas-find --regex '\.(c|h)$'
+atlas-find --path '*/src/*.c'
+atlas-find -t f -l 5 '*.desktop'
 atlas-find --count '*.c'
 atlas-find --json '*.desktop'
 .EE
+.TP
+.EX
+atlas-find -0 '*.c' | xargs -0 ls -l
+.EE
+Pipe NUL-delimited paths safely.
 Query the index.
 .TP
 .EX
@@ -204,7 +262,14 @@ Query scanning is single-threaded.
 The index is a snapshot: run
 .B \-\-refresh
 manually or from a hook/schedule.
-Pattern matching is on basenames only and does not search file contents.
+Pattern matching is on basenames by default (full paths with
+.BR \-\-path )
+and never searches file contents.
+.BR \-\-regex " and " \-\-path
+are slower than basename wildcards because they evaluate every unique name or
+full path.
+No size, mtime, permission or content filters are available; symlinked
+directories are not traversed.
 .SH SEE ALSO
 .BR find (1),
 .BR fd (1),

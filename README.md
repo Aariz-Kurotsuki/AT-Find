@@ -9,7 +9,9 @@ Written in C (single file; libc, optional libzstd).
 `fd` cuts wall time but burns ~2× CPU; `plocate` is instant but its system index
 contained **zero** `/home/artix` entries. `atlas-find` keeps a user-owned,
 mmap-able index of your home: wildcard/name searches take ~29 ms, exact lookups
-~1 ms, the index is ~12 MB, and there is no daemon.
+~1 ms, the index is ~12 MB, and there is no daemon. Queries also cover POSIX
+extended regex, full-path matching, type filters, limits, JSON, and NUL-delimited
+output — still with no extra runtime dependencies.
 
 ## Build & install
 
@@ -32,8 +34,13 @@ atlas-find --build ~ --profile compact   # fast | hybrid (default) | compact
 atlas-find '*.desktop'         # wildcard on basename
 atlas-find -i atlas            # case-insensitive substring
 atlas-find --exact atlas_find.c  # binary-searched exact filename lookup
+atlas-find -r '\.(c|h)$'      # POSIX extended regex
+atlas-find --path '*/src/*.c'  # match the full path (wildcards may span '/')
+atlas-find -t f -t d '*.log'   # filter by type: f d l p s c b a (or f,d)
+atlas-find -l 1 '*.desktop'    # stop after N matches (0 = unlimited)
 atlas-find --count '*.c'       # number of matches
 atlas-find --json '*.desktop'  # JSON array of paths
+atlas-find -0 '*.c'            # NUL-delimited paths (for xargs -0)
 atlas-find --no-index '*.c'    # direct getdents64 walk (no index)
 atlas-find --status --json     # index info for statusline/other nodes
 ```
@@ -41,9 +48,14 @@ atlas-find --status --json     # index info for statusline/other nodes
 Default index: `$ATLAS_FIND_INDEX`, else `$XDG_CACHE_HOME/atlas-find/index.bin`,
 else `~/.cache/atlas-find/index.bin`.
 
-Patterns match the basename: `* ? [abc] [a-z] [!abc]`, or substring when no
-wildcard (smart-case). Missing or corrupt index falls back to a bounded direct
-walk; header bounds and every string/name access are checked.
+Patterns match the basename by default: `* ? [abc] [a-z] [!abc]`, or substring
+when no wildcard (smart-case: case-insensitive unless the pattern has uppercase).
+`--path` matches the full path instead, `--regex` switches to POSIX extended
+regular expressions (smart-case ignores escaped characters when deciding case),
+and `-t` filters by the type already stored in the index (`f` file, `d` dir,
+`l` link, `p` fifo, `s` socket, `c` char, `b` block, `a` any). `--exact` cannot
+be combined with `--regex` or `--path`. Missing or corrupt index falls back to a
+bounded direct walk; header bounds and every string/name access are checked.
 
 ## Safety & performance
 
@@ -70,8 +82,11 @@ walk; header bounds and every string/name access are checked.
   itself stays indexed) so refresh writes don't make it dirty forever; ignored
   entirely when the index lives in the root itself.
 - `--build`/`--rebuild` always do a full build; `--refresh` is the incremental path.
-- Path output uses a lazily built, bounded directory-path cache (64 MB cap), so
-  broad wildcards stay linear: home `*` count 0.19 s, all 1.7M paths 2.85 s.
+- Path output uses a lazily built, bounded directory-path cache (64 MB cap) and
+  a reusable formatting buffer (no per-result allocation), so broad wildcards
+  stay linear: home `*` count ~35 ms, all 1.7M paths ~2.9 s; `/usr` all paths
+  ~0.44 s. Type filters reuse the stored occurrence type nibble at no extra
+  index cost.
 - v4 format: basenames deduplicated, sorted and front-coded in 512-name restart
   blocks; occurrences stored CSR-packed (4 bytes each); exact lookups binary-search
   the dictionary (no hash table on disk). Checksum metadata costs only 40 bytes in
@@ -119,6 +134,12 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for measured comparisons against
   index (cache dir); set `ATLAS_FIND_INDEX` elsewhere if you need them searchable.
 - Query is single-threaded; the default hybrid layout pays occurrence inflation
   only when paths are printed, and compact pays name inflation on every scan.
+- `--regex` and `--path` are inherently heavier than basename wildcards because
+  every unique name (and for `--path`, every full path) is evaluated; on `/usr`
+  warm they take ~50–60 ms and ~600 ms respectively versus ~13–22 ms for plain
+  basename queries. Type filters are essentially free.
+- No size, mtime, permission or content filters, and symlinked directories are
+  not traversed (entries themselves are indexed and filterable by type).
 - Index is a snapshot; run `--refresh` manually or from a hook/schedule.
 - Checksums are 64-bit non-cryptographic integrity checks for accidental
   corruption, not tamper protection. Verification is lazy: sections are verified

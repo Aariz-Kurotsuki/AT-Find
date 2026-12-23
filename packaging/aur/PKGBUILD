@@ -2,13 +2,13 @@
 #
 # Local release tarball (deterministic; regenerated from the project tree):
 #   tar -C /tmp/af-pkg-src --sort=name --mtime='2026-12-23 00:00:00 UTC' \
-#       --owner=0 --group=0 --numeric-owner -cf - atlas-find-0.4.0 \
-#     | gzip -n -9 > atlas-find-0.4.0.tar.gz
-# where /tmp/af-pkg-src/atlas-find-0.4.0 contains src/atlas_find.c,
+#       --owner=0 --group=0 --numeric-owner -cf - atlas-find-0.5.0 \
+#     | gzip -n -9 > atlas-find-0.5.0.tar.gz
+# where /tmp/af-pkg-src/atlas-find-0.5.0 contains src/atlas_find.c,
 # Makefile, README.md, LICENSE, atlas-find.1, .gitignore and docs/.
 #
 # Local build/validation:
-#   cp atlas-find-0.4.0.tar.gz PKGBUILD /tmp/af-pkg/ && cd /tmp/af-pkg
+#   cp atlas-find-0.5.0.tar.gz PKGBUILD /tmp/af-pkg/ && cd /tmp/af-pkg
 #   makepkg -f
 #
 # Before publishing to the AUR, either upload this tarball together with the
@@ -18,7 +18,7 @@
 #   sha256sums=('...')
 
 pkgname=atlas-find
-pkgver=0.4.0
+pkgver=0.5.0
 pkgrel=1
 pkgdesc="Compact, fast filename index for the ATLAS constellation"
 arch=('x86_64' 'aarch64')
@@ -27,7 +27,7 @@ license=('MIT')
 depends=('glibc' 'zstd')
 makedepends=('pkgconf')
 source=("$pkgname-$pkgver.tar.gz")
-sha256sums=('33e61b0e2f6421851c7328ef508939604a6f5544da53eab3752d92dbe76573b1')
+sha256sums=('38e91c832c593b3b50cef88b65511016d1e3490d500a44a439d95a2c8d33cc9f')
 
 build() {
   cd "$pkgname-$pkgver"

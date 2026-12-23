@@ -1,5 +1,5 @@
 /*
- * atlas-find 0.4 — a compact, fast, safe filename index for the ATLAS constellation.
+ * atlas-find 0.5 — a compact, fast, safe filename index for the ATLAS constellation.
  *
  * Index format v4 (v3 layout + per-section checksums):
  *   header + root path + block directory (offsets + per-block checksums) +
@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <regex.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -342,14 +343,35 @@ typedef struct {
     int exact;
     int suffix_only;
     int prefix_only;
+    int regex;
+    regex_t re;
+    int re_ok;
+    int path;
+    uint16_t type_mask;
 } Matcher;
 
-static void matcher_init(Matcher *m, const char *pat, int icase, int exact) {
+static int matcher_init(Matcher *m, const char *pat, int icase, int exact, int regex, int path) {
     memset(m, 0, sizeof *m);
     m->pat = pat;
     m->len = strlen(pat);
     m->icase = icase;
     m->exact = exact;
+    m->regex = regex;
+    m->path = path;
+    m->type_mask = 0xFFFFu;
+    if (regex) {
+        int cflags = REG_EXTENDED | REG_NOSUB;
+        if (icase) cflags |= REG_ICASE;
+        int rc = regcomp(&m->re, pat, cflags);
+        if (rc != 0) {
+            char err[256];
+            regerror(rc, &m->re, err, sizeof err);
+            fprintf(stderr, "atlas-find: invalid regex: %s\n", err);
+            return 0;
+        }
+        m->re_ok = 1;
+        return 1;
+    }
     m->wildcard = has_wildcard(pat, m->len);
     if (m->wildcard) {
         size_t stars = 0, pos = 0;
@@ -361,6 +383,23 @@ static void matcher_init(Matcher *m, const char *pat, int icase, int exact) {
         else if (stars == 1 && pos == m->len - 1 && !has_wildcard(pat, m->len - 1))
             m->prefix_only = 1;
     }
+    return 1;
+}
+
+static void matcher_free(Matcher *m) {
+    if (m->re_ok) {
+        regfree(&m->re);
+        m->re_ok = 0;
+    }
+}
+
+static int matcher_type_ok(const Matcher *m, unsigned type) {
+    if (type > 15u) return 0;
+    return (int)((m->type_mask >> type) & 1u);
+}
+
+static int matcher_any_type(const Matcher *m) {
+    return m->type_mask == 0xFFFFu;
 }
 
 static int ends_with(const char *name, size_t nlen, const char *suf, size_t slen, int icase) {
@@ -373,6 +412,10 @@ static int ends_with(const char *name, size_t nlen, const char *suf, size_t slen
 }
 
 static int matcher_matches(const Matcher *m, const char *name, size_t nlen) {
+    if (m->regex) {
+        (void)nlen; /* decoded names and paths are NUL-terminated */
+        return regexec(&m->re, name, 0, NULL, 0) == 0;
+    }
     if (m->wildcard) {
         if (m->suffix_only) return ends_with(name, nlen, m->pat + 1, m->len - 1, m->icase);
         if (m->prefix_only) {
@@ -906,24 +949,21 @@ static char *dir_path_get(AfIndex *ix, uint32_t dir_id, int *is_cached) {
     return out;
 }
 
-/* Build a full path from parent dir id + entry name. Caller frees. */
-static char *build_path(AfIndex *ix, uint32_t dir_id, const char *ename, size_t elen) {
-    if (dir_id >= ix->h->dir_count) return NULL;
-    if (!index_ensure_dirs(ix)) return NULL;
+/* Format a full path from parent dir id + entry name into caller's buffer.
+ * Returns the path length, or -1 on failure. */
+static int build_path_buf(AfIndex *ix, uint32_t dir_id, const char *ename, size_t elen,
+                          char *out, size_t outcap) {
+    if (!out || outcap == 0 || dir_id >= ix->h->dir_count) return -1;
+    if (!index_ensure_dirs(ix)) return -1;
     int cached = 0;
     char *dpath = dir_path_get(ix, dir_id, &cached);
     if (dpath) {
         size_t dl = strlen(dpath);
         int root_slash = (dl == 1 && dpath[0] == '/');
         size_t need = dl + (root_slash ? 0u : 1u) + elen;
-        if (need > AF_MAX_PATH) {
+        if (need + 1 > outcap) {
             if (!cached) free(dpath);
-            return NULL;
-        }
-        char *out = malloc(need + 1);
-        if (!out) {
-            if (!cached) free(dpath);
-            return NULL;
+            return -1;
         }
         memcpy(out, dpath, dl);
         size_t pos = dl;
@@ -932,51 +972,41 @@ static char *build_path(AfIndex *ix, uint32_t dir_id, const char *ename, size_t 
         pos += elen;
         out[pos] = 0;
         if (!cached) free(dpath);
-        return out;
+        return (int)pos;
     }
     uint32_t chain[AF_MAX_DEPTH];
     int nchain = 0;
     uint32_t d = dir_id;
     int guard = 0;
     while (d != ix->h->root_id) {
-        if (d >= ix->h->dir_count || guard++ > AF_MAX_DEPTH) return NULL;
+        if (d >= ix->h->dir_count || guard++ > AF_MAX_DEPTH) return -1;
         const AfDir2 *dir = &ix->dirs[d];
-        if (nchain >= AF_MAX_DEPTH) return NULL;
+        if (nchain >= AF_MAX_DEPTH) return -1;
         chain[nchain++] = dir->name_id;
         d = dir->parent;
     }
-
     size_t root_len = ix->h->root_len;
-    if (root_len > AF_MAX_PATH) return NULL;
-    size_t cap = AF_MAX_PATH + 1; /* bounded, then checked as we append */
-    char *out = malloc(cap);
-    if (!out) return NULL;
-    size_t pos = 0;
+    if (root_len >= outcap) return -1;
     memcpy(out, ix->root, root_len);
-    pos = root_len;
+    size_t pos = root_len;
     int root_slash = (root_len == 1 && ix->root[0] == '/');
-
     char nbuf[AF_MAX_NAME + 1];
     for (int i = nchain - 1; i >= 0; i--) {
         size_t nl = 0;
-        if (!index_get_name(ix, chain[i], nbuf, &nl)) { free(out); return NULL; }
-        if (!(root_slash && pos == 1)) {
-            if (pos + 1 + nl > AF_MAX_PATH) { free(out); return NULL; }
-            out[pos++] = '/';
-        }
-        if (pos + nl > AF_MAX_PATH) { free(out); return NULL; }
+        if (!index_get_name(ix, chain[i], nbuf, &nl)) return -1;
+        int need_slash = !(root_slash && pos == 1);
+        if (pos + (need_slash ? 1u : 0u) + nl >= outcap) return -1;
+        if (need_slash) out[pos++] = '/';
         memcpy(out + pos, nbuf, nl);
         pos += nl;
     }
-    if (!(root_slash && pos == 1)) {
-        if (pos + 1 + elen > AF_MAX_PATH) { free(out); return NULL; }
-        out[pos++] = '/';
-    }
-    if (pos + elen > AF_MAX_PATH) { free(out); return NULL; }
+    int need_slash = !(root_slash && pos == 1);
+    if (pos + (need_slash ? 1u : 0u) + elen >= outcap) return -1;
+    if (need_slash) out[pos++] = '/';
     memcpy(out + pos, ename, elen);
     pos += elen;
     out[pos] = 0;
-    return out;
+    return (int)pos;
 }
 
 /* ---------- query ---------- */
@@ -985,7 +1015,11 @@ typedef struct {
     int count_only;
     int json;
     int first;
+    int null_out;
     uint64_t count;
+    uint64_t limit;
+    int done;
+    char *pathbuf;
 } Emit;
 
 static void print_json_string(const char *s);
@@ -996,6 +1030,9 @@ static int emit_path(Emit *e, const char *path) {
         e->first = 0;
         putchar('\n');
         print_json_string(path);
+    } else if (e->null_out) {
+        fputs(path, stdout);
+        putchar('\0');
     } else {
         puts(path);
     }
@@ -1003,25 +1040,47 @@ static int emit_path(Emit *e, const char *path) {
 }
 
 /* Emit or count all occurrences of a matched unique name. */
-static int emit_occurrences(AfIndex *ix, uint32_t nid, const char *name, size_t nlen, Emit *e) {
+static int emit_occurrences(AfIndex *ix, uint32_t nid, const char *name, size_t nlen,
+                            const Matcher *m, Emit *e) {
     if (nid >= ix->h->name_count) return -1;
     if (!index_ensure_offsets(ix)) return -1;
     uint32_t start = ix->name_offsets[nid];
     uint32_t end = ix->name_offsets[nid + 1];
     if (start > end || end > ix->h->entry_count) return -1;
-    if (e->count_only) {
-        e->count += (uint64_t)(end - start);
+    int any_type = matcher_any_type(m);
+
+    /* Fast count path: no per-occurrence work when type/path/limit don't apply. */
+    if (e->count_only && !m->path) {
+        if (any_type && e->limit == 0) {
+            e->count += (uint64_t)(end - start);
+            return 0;
+        }
+        if (!index_ensure_occ(ix)) return -1;
+        for (uint32_t i = start; i < end; i++) {
+            uint32_t packed = ix->occ[i];
+            uint32_t dir_id = packed >> 4;
+            if (dir_id >= ix->h->dir_count) return -1;
+            if (any_type || matcher_type_ok(m, packed & 0x0Fu)) {
+                e->count++;
+                if (e->limit && e->count >= e->limit) { e->done = 1; break; }
+            }
+        }
         return 0;
     }
+
     if (!index_ensure_occ(ix)) return -1;
     for (uint32_t i = start; i < end; i++) {
         uint32_t packed = ix->occ[i];
         uint32_t dir_id = packed >> 4;
         if (dir_id >= ix->h->dir_count) return -1;
-        char *path = build_path(ix, dir_id, name, nlen);
-        if (!path) return -1;
-        emit_path(e, path);
-        free(path);
+        if (!any_type && !matcher_type_ok(m, packed & 0x0Fu)) continue;
+        if (!e->pathbuf) return -1;
+        int plen = build_path_buf(ix, dir_id, name, nlen, e->pathbuf, AF_MAX_PATH + 1);
+        if (plen < 0) return -1;
+        if (m->path && !matcher_matches(m, e->pathbuf, (size_t)plen)) continue;
+        if (!e->count_only) emit_path(e, e->pathbuf);
+        e->count++;
+        if (e->limit && e->count >= e->limit) { e->done = 1; break; }
     }
     return 0;
 }
@@ -1075,11 +1134,12 @@ static int query_index(const char *index_path, const Matcher *m, Emit *e) {
     if (!index_open(index_path, &ix)) return -1;
     int rc = 0;
 
-    if (e->json) putchar('[');
+    if (e->json && !e->count_only) putchar('[');
     e->first = 1;
     e->count = 0;
+    e->done = 0;
 
-    if (m->exact && !m->icase && !m->wildcard) {
+    if (m->exact && !m->icase && !m->wildcard && !m->path && !m->regex) {
         uint32_t nid = 0;
         int r = exact_find_name(&ix, m->pat, m->len, &nid);
         if (r < 0) {
@@ -1088,7 +1148,8 @@ static int query_index(const char *index_path, const Matcher *m, Emit *e) {
         } else if (r == 1) {
             char nb[AF_MAX_NAME + 1];
             size_t nl = 0;
-            if (!index_get_name(&ix, nid, nb, &nl) || emit_occurrences(&ix, nid, nb, nl, e) != 0) {
+            if (!index_get_name(&ix, nid, nb, &nl) ||
+                emit_occurrences(&ix, nid, nb, nl, m, e) != 0) {
                 fprintf(stderr, "atlas-find: corrupt index occurrence table\n");
                 rc = 1;
             }
@@ -1096,7 +1157,7 @@ static int query_index(const char *index_path, const Matcher *m, Emit *e) {
     } else {
         char name[AF_MAX_NAME + 1];
         BlockDec d;
-        for (uint64_t b = 0; b < ix.h->block_count && rc == 0; b++) {
+        for (uint64_t b = 0; b < ix.h->block_count && rc == 0 && !e->done; b++) {
             if (!dec_init(&ix, b, &d)) { rc = 1; break; }
             uint64_t base = b * AF_BLOCK_SIZE;
             uint32_t idx = 0;
@@ -1105,9 +1166,10 @@ static int query_index(const char *index_path, const Matcher *m, Emit *e) {
                 int r = dec_next(&d, name, &nlen);
                 if (r == 0) break;
                 if (r < 0) { rc = 1; break; }
-                if (matcher_matches(m, name, nlen)) {
+                if (m->path || matcher_matches(m, name, nlen)) {
                     uint32_t nid = (uint32_t)(base + idx);
-                    if (emit_occurrences(&ix, nid, name, nlen, e) != 0) { rc = 1; break; }
+                    if (emit_occurrences(&ix, nid, name, nlen, m, e) != 0) { rc = 1; break; }
+                    if (e->done) break;
                 }
                 idx++;
             }
@@ -1118,7 +1180,7 @@ static int query_index(const char *index_path, const Matcher *m, Emit *e) {
 
     if (rc == 0) {
         if (e->count_only) printf("%" PRIu64 "\n", e->count);
-        if (e->json) {
+        if (e->json && !e->count_only) {
             if (!e->first) putchar('\n');
             puts("]");
         }
@@ -1190,9 +1252,10 @@ static int direct_walk(const char *root, const Matcher *m, Emit *e) {
     int rc = 0;
     e->first = 1;
     e->count = 0;
+    e->done = 0;
     if (e->json && !e->count_only) putchar('[');
 
-    while (nstack > 0 && rc == 0) {
+    while (nstack > 0 && rc == 0 && !e->done) {
         WalkTask task = stack[--nstack];
         int fd = open(task.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0) { free(task.path); continue; }
@@ -1225,15 +1288,26 @@ static int direct_walk(const char *root, const Matcher *m, Emit *e) {
                         else
                             type = DT_REG;
                     }
-                    if (matcher_matches(m, de->d_name, nlen)) {
-                        e->count++;
-                        if (!e->count_only) {
-                            char *full = NULL;
-                            if (join_path(task.path, de->d_name, &full)) {
-                                emit_path(e, full);
-                                free(full);
+                    if (matcher_type_ok(m, type)) {
+                        char *full = NULL;
+                        int need_full = m->path || !e->count_only;
+                        const char *subject = de->d_name;
+                        size_t slen = nlen;
+                        if (need_full) {
+                            if (!join_path(task.path, de->d_name, &full)) {
+                                rc = 1;
+                            } else if (m->path) {
+                                subject = full;
+                                slen = strlen(full);
                             }
                         }
+                        if (rc == 0 && matcher_matches(m, subject, slen)) {
+                            e->count++;
+                            if (!e->count_only) emit_path(e, full);
+                            if (e->limit && e->count >= e->limit) e->done = 1;
+                        }
+                        free(full);
+                        if (rc || e->done) break;
                     }
                     if (type == DT_DIR) {
                         char *child = NULL;
@@ -1250,7 +1324,7 @@ static int direct_walk(const char *root, const Matcher *m, Emit *e) {
                 }
                 pos += de->d_reclen;
             }
-            if (rc) break;
+            if (rc || e->done) break;
         }
         close(fd);
         free(task.path);
@@ -2739,9 +2813,62 @@ static const char *default_index_path(void) {
     return path;
 }
 
+static int parse_type_arg(const char *v, uint16_t *mask) {
+    uint16_t out = 0;
+    const char *p = v;
+    if (!p || !*p) return 0;
+    while (*p) {
+        const char *start = p;
+        while (*p && *p != ',') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 0) return 0;
+        if (len == 1) {
+            switch (start[0]) {
+                case 'f': out |= (uint16_t)(1u << DT_REG); break;
+                case 'd': out |= (uint16_t)(1u << DT_DIR); break;
+                case 'l': out |= (uint16_t)(1u << DT_LNK); break;
+                case 'p': out |= (uint16_t)(1u << DT_FIFO); break;
+                case 's': out |= (uint16_t)(1u << DT_SOCK); break;
+                case 'c': out |= (uint16_t)(1u << DT_CHR); break;
+                case 'b': out |= (uint16_t)(1u << DT_BLK); break;
+                case 'a': out = 0xFFFFu; break;
+                default: return 0;
+            }
+        } else if (len == 4 && !strncmp(start, "file", 4)) {
+            out |= (uint16_t)(1u << DT_REG);
+        } else if ((len == 3 && !strncmp(start, "dir", 3)) ||
+                   (len == 9 && !strncmp(start, "directory", 9))) {
+            out |= (uint16_t)(1u << DT_DIR);
+        } else if ((len == 4 && !strncmp(start, "link", 4)) ||
+                   (len == 7 && !strncmp(start, "symlink", 7))) {
+            out |= (uint16_t)(1u << DT_LNK);
+        } else if (len == 4 && !strncmp(start, "fifo", 4)) {
+            out |= (uint16_t)(1u << DT_FIFO);
+        } else if ((len == 4 && !strncmp(start, "sock", 4)) ||
+                   (len == 6 && !strncmp(start, "socket", 6))) {
+            out |= (uint16_t)(1u << DT_SOCK);
+        } else if (len == 4 && !strncmp(start, "char", 4)) {
+            out |= (uint16_t)(1u << DT_CHR);
+        } else if (len == 5 && !strncmp(start, "block", 5)) {
+            out |= (uint16_t)(1u << DT_BLK);
+        } else if ((len == 3 && !strncmp(start, "any", 3)) ||
+                   (len == 3 && !strncmp(start, "all", 3))) {
+            out = 0xFFFFu;
+        } else {
+            return 0;
+        }
+        if (*p == ',') {
+            p++;
+            if (!*p) return 0;
+        }
+    }
+    *mask = out ? out : 0xFFFFu;
+    return 1;
+}
+
 static void usage(FILE *out) {
     fprintf(out,
-        "atlas-find 0.4.0 — ATLAS constellation file index\n"
+        "atlas-find 0.5.0 — ATLAS constellation file index\n"
         "\n"
         "Usage:\n"
         "  atlas-find [OPTIONS] PATTERN\n"
@@ -2753,8 +2880,14 @@ static void usage(FILE *out) {
         "  -i, --ignore-case     Case-insensitive match\n"
         "  -s, --case-sensitive  Case-sensitive match\n"
         "  -e, --exact           Match the full file name (binary-searched dictionary)\n"
+        "  -r, --regex           POSIX extended regex (basename, or full path with --path)\n"
+        "  -p, --path            Match against the full path instead of the basename\n"
+        "  -t, --type TYPES      Filter by type: f file, d dir, l link, p fifo, s socket,\n"
+        "                        c char, b block, a any (comma-separated or repeated)\n"
         "      --count           Print only the number of matches\n"
         "      --json            Print results as a JSON array\n"
+        "  -0, --null            Terminate paths with NUL (for xargs -0)\n"
+        "  -l, --limit N         Stop after N matches (0 = unlimited)\n"
         "      --no-index        Walk the directory tree directly\n"
         "      --index FILE      Use FILE instead of the default index\n"
         "      --root DIR        Root for direct walks / fallback\n"
@@ -2774,9 +2907,10 @@ static void usage(FILE *out) {
         "                 $XDG_CACHE_HOME/atlas-find/index.bin or\n"
         "                 ~/.cache/atlas-find/index.bin\n"
         "\n"
-        "Patterns are matched against the file name (basename). Wildcards:\n"
-        "  *  ?  [abc]  [a-z]  [!abc]\n"
-        "Without wildcards the pattern is a substring (smart-case).\n");
+        "Patterns match the basename by default (use --path for full paths).\n"
+        "Wildcards:  *  ?  [abc]  [a-z]  [!abc]\n"
+        "Without wildcards or --regex, the pattern is a substring (smart-case:\n"
+        "case-insensitive unless the pattern contains uppercase).\n");
 }
 
 static void print_json_string(const char *s) {
@@ -2836,6 +2970,10 @@ int main(int argc, char **argv) {
     int mode_build = 0, mode_refresh = 0, mode_status = 0;
     int profile_explicit = 0;
     int icase = -1, exact = 0, count_only = 0, json = 0, no_index = 0, quiet = 0;
+    int regex_mode = 0, path_mode = 0, null_out = 0;
+    uint64_t limit = 0;
+    uint16_t type_mask = 0xFFFFu;
+    int type_seen = 0;
     const char *index_path = NULL;
     const char *root_opt = NULL;
     const char *pattern = NULL;
@@ -2861,6 +2999,39 @@ int main(int argc, char **argv) {
             count_only = 1;
         } else if (!strcmp(a, "--exact") || !strcmp(a, "-e")) {
             exact = 1;
+        } else if (!strcmp(a, "--regex") || !strcmp(a, "-r")) {
+            regex_mode = 1;
+        } else if (!strcmp(a, "--path") || !strcmp(a, "-p")) {
+            path_mode = 1;
+        } else if (!strcmp(a, "--null") || !strcmp(a, "-0")) {
+            null_out = 1;
+        } else if (!strcmp(a, "--limit") || !strcmp(a, "-l")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "atlas-find: --limit needs a number\n");
+                return 2;
+            }
+            const char *v = argv[++i];
+            char *endp = NULL;
+            errno = 0;
+            unsigned long long n = strtoull(v, &endp, 10);
+            if (errno != 0 || !endp || endp == v || *endp || v[0] == '-') {
+                fprintf(stderr, "atlas-find: invalid limit '%s'\n", v);
+                return 2;
+            }
+            limit = (uint64_t)n;
+        } else if (!strcmp(a, "--type") || !strcmp(a, "-t")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "atlas-find: --type needs a value\n");
+                return 2;
+            }
+            const char *v = argv[++i];
+            uint16_t tm = 0;
+            if (!parse_type_arg(v, &tm)) {
+                fprintf(stderr, "atlas-find: unknown type '%s' (f|d|l|p|s|c|b|a)\n", v);
+                return 2;
+            }
+            if (!type_seen) { type_mask = 0; type_seen = 1; }
+            type_mask |= tm;
         } else if (!strcmp(a, "--ignore-case") || !strcmp(a, "-i")) {
             icase = 1;
         } else if (!strcmp(a, "--case-sensitive") || !strcmp(a, "-s")) {
@@ -2884,7 +3055,7 @@ int main(int argc, char **argv) {
             usage(stdout);
             return 0;
         } else if (!strcmp(a, "--version") || !strcmp(a, "-v")) {
-            puts("atlas-find 0.4.0");
+            puts("atlas-find 0.5.0");
             return 0;
         } else if (!strcmp(a, "--")) {
             for (int j = i + 1; j < argc && npos < 2; j++) pos_args[npos++] = argv[j];
@@ -2924,26 +3095,52 @@ int main(int argc, char **argv) {
         fprintf(stderr, "atlas-find: pattern too long\n");
         return 2;
     }
+    if (json && null_out) {
+        fprintf(stderr, "atlas-find: --json and --null are incompatible\n");
+        return 2;
+    }
+    if (regex_mode && exact) {
+        fprintf(stderr, "atlas-find: --exact and --regex are incompatible\n");
+        return 2;
+    }
+    if (path_mode && exact) {
+        fprintf(stderr, "atlas-find: --exact cannot be combined with --path\n");
+        return 2;
+    }
     if (icase < 0) {
         if (exact) {
             icase = 0;
         } else {
             icase = 1;
             for (const unsigned char *p = (const unsigned char *)pattern; *p; p++) {
+                if (regex_mode && *p == '\\' && p[1]) { p++; continue; }
                 if (*p >= 'A' && *p <= 'Z') { icase = 0; break; }
             }
         }
     }
     Matcher m;
-    matcher_init(&m, pattern, icase, exact);
+    if (!matcher_init(&m, pattern, icase, exact, regex_mode, path_mode)) return 2;
+    m.type_mask = type_mask;
     Emit e;
     memset(&e, 0, sizeof e);
     e.count_only = count_only;
     e.json = json;
+    e.null_out = null_out;
+    e.limit = limit;
+    e.pathbuf = malloc(AF_MAX_PATH + 1);
+    if (!e.pathbuf) {
+        matcher_free(&m);
+        fprintf(stderr, "atlas-find: out of memory\n");
+        return 1;
+    }
 
     if (!no_index) {
         int r = query_index(index_path, &m, &e);
-        if (r == 0 || r == 1) return r;
+        if (r == 0 || r == 1) {
+            free(e.pathbuf);
+            matcher_free(&m);
+            return r;
+        }
         /* r == -1: no valid index -> fallback walk below */
     }
 
@@ -2965,5 +3162,8 @@ int main(int argc, char **argv) {
     if (!root) root = ".";
     if (!no_index && af_verbose)
         fprintf(stderr, "atlas-find: no valid index, walking %s directly\n", root);
-    return direct_walk(root, &m, &e);
+    int wrc = direct_walk(root, &m, &e);
+    free(e.pathbuf);
+    matcher_free(&m);
+    return wrc;
 }

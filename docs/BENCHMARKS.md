@@ -170,3 +170,18 @@ prints the root.
   (1,725,153 entries, 537,380 unique names, 128,213 dirs, 8,397 blocks).
 - v3 hybrid `--build /home/artix`: 76.8 MB RSS peak observed, 12.36 MiB index;
   `/usr`: 462,173 entries, 426 blocks.
+
+## v0.5 query extensions (fresh `/usr`, warm, 0.5.0)
+
+Type filters reuse the stored occurrence type nibble; regex and `--path`
+evaluate every unique name or full path respectively.
+
+- `*.desktop` count 13.3 ms, paths 21.6 ms; exact count 1.5 ms, exact paths 8.0 ms.
+- `-t f '*.desktop'` count 18.0 ms, paths 21.3 ms (489 regular files, matches
+  `find`; all types 503 = 489 files + 4 dirs + 10 links).
+- `-r -i atlas` count 52.8 ms, paths 59.3 ms (36 entries, 29 regular files).
+- `-p '*/bin/*.desktop'` count 605.7 ms, paths 597.3 ms (expands a full path per
+  occurrence even for count-only; only worth it for path patterns).
+- all count 14.4 ms; all paths 444.7 ms (reusable path buffer, down from 512 ms
+  in the v4 measurement).
+- Index and sidecar sizes are unchanged (format 4): 3,758,669 B + 158,697 B.

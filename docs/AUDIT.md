@@ -7,7 +7,7 @@ Date: 2026-12-24. Binary: `atlas-find 0.4.0` (v4 format with per-section checksu
 | Check | Result |
 | --- | --- |
 | ASan + UBSan basic build/query/exact/direct/status/error paths | clean, no leaks |
-| Corrupt/truncated index fuzzing (ASan/UBSan): 716 v1, 1,668 v2, 4,590 v3 profiles, 1,400 refresh sidecar/index, 900 after path-cache patch, 1,200 v4 checksum meta/index refresh + queries | 0 crashes / UB reports (10,474 total: 2,384 v1/v2 + 8,090 v3/v4-era) |
+| Corrupt/truncated index fuzzing (ASan/UBSan): 716 v1, 1,668 v2, 4,590 v3 profiles, 1,400 refresh sidecar/index, 900 after path-cache patch, 1,200 v4 checksum meta/index refresh + queries, 150 v0.5 regex/path/type/limit queries | 0 crashes / UB reports (10,624 total: 2,384 v1/v2 + 8,240 v3/v4-era) |
 | v4 checksum corruption tests (root, block directory, dirs, offsets, occurrences, name blocks, header checksum, meta payload/magic) | detected before use: invalid root/block/header falls back to walk; section/block damage returns clean error; refresh falls back to full rebuild |
 | Concurrent queries during atomic rebuilds (hybrid) | 120/120 correct, 0 failures |
 | Concurrent refresh + queries (25 refreshes, 28 queries) | 0 failures; final state identical to `find` |
@@ -127,8 +127,9 @@ the header and +8 B per block (+8,472 B home, +3,448 B `/usr`).
   count-only queries still succeed (lazy verification); corrupted meta payload or
   magic triggers full rebuild on refresh. 1,200 fresh ASan/UBSan corrupt
   meta/index fuzz cases (refresh + queries) produced 0 crashes/UB; these 1,200
-  v4 cases bring the v3/v4-era cumulative total to 8,090 (10,474 including
-  the earlier v1/v2 cases).
+  v4 cases bring the v3/v4-era cumulative total to 8,090; 150 bounded v0.5
+  corrupt-index query cases (regex/path/type/limit/JSON/NUL) add 150 more
+  (10,624 including the earlier v1/v2 cases).
 - Format compatibility: v4 indexes are rejected cleanly by older or `NO_ZSTD=1`
   builds where compressed; v2/v3 indexes are rejected and fall back to direct walk
   until rebuilt. `make NO_ZSTD=1` writes raw v4 indexes and rejects compressed v4
@@ -190,7 +191,8 @@ the header and +8 B per block (+8,472 B home, +3,448 B `/usr`).
   corruption, not tamper protection; verification is lazy (sections on first use,
   name blocks as decoded), so damage in an unused section may go unnoticed until a
   later query/refresh. Corrupt data still returns clean errors/fallback; 10,474
-  cumulative fuzz cases (including 1,200 v4 checksum cases) confirm no
+  cumulative fuzz cases (including 1,200 v4 checksum cases and 150 v0.5
+  query-option cases) confirm no
   out-of-bounds reads on the tested builds.
 - Format v4 is not backward-compatible with v2/v3 indexes; rebuild with `--build`
   after upgrading.
