@@ -10,7 +10,7 @@
 #   cd /tmp/af-pkg && makepkg -f
 
 pkgname=atfind
-pkgver=0.6.1
+pkgver=0.7.0
 pkgrel=1
 pkgdesc="Compact, fast filename index for the ATLAS constellation"
 arch=('x86_64' 'aarch64')
@@ -19,7 +19,7 @@ license=('MIT')
 depends=('glibc' 'zstd')
 makedepends=('pkgconf')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/Aariz-Kurotsuki/AT-Find/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('6061da969b9292b76102645f1414c6f5999ce9c1eee4d76f42a70b90d7f47073')
+sha256sums=('c6a58ee4322b001b45f83bea72f4e868b49ed8d0b723f0061c768935a55a288d')
 
 build() {
   cd "AT-Find-$pkgver"
