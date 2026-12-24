@@ -232,13 +232,64 @@ evaluate every unique name or full path respectively.
   byte-identical to 0.6.0 for the same input (format v4 unchanged).
 
 
-## v0.7.0 feature pass
+## v0.7.0/0.7.1 feature benchmarks
 
-No new comparative wall-time claims: `--size`, `--mtime` and `--perm` are
-explicitly direct-walk features because the v4 index stores names/types only,
-so their cost is a filesystem scan rather than an indexed lookup. Normal
-indexed queries remain on the same v4 layout and query paths. `--ignore` and
-`--follow` are opt-in at build time; default indexes and query performance are
-unchanged. Functional parity for the new features is covered by
-`tests/test_atfind.py` (`make check`), including ignored index refresh
-preserving filters and loop-safe follow output.
+Measured 2026-12-24 on a controlled synthetic tree under `/tmp` (tmpfs, warm
+cache, AMD/Artix host; tools: GNU findutils 4.11.0, fd 10.5.2, ripgrep 15.0.0,
+atfind 0.7.1 built `-O2 -g`). Tree: 120 directories x 250 files = 30,000 files
+plus ignore/symlink fixtures; sparse file sizes include 2 MiB, 512 KiB and
+1 KiB files, 10% have an mtime 10 days old, and 10% are mode 0755. Timings are
+median of 7 runs after one warm-up, stdout redirected to `/dev/null`, with
+matching result counts verified for every row (e.g. size 3000, mtime 27064,
+perm 3014, follow 30570, ignore 30014, ignore+hidden 30048).
+
+| Case | Tool | Matches | Median ms |
+|---|---|---:|---:|
+| size >1MiB (`--size +1M`) | atfind | 3000 | **33.0** |
+| | find `-size +1M` | 3000 | 52.5 |
+| | fd `--size +1m` | 3000 | 61.3 |
+| mtime newer 1d (`--mtime -1d`) | atfind | 27064 | **35.5** |
+| | find `-mtime -1` | 27064 | 42.8 |
+| | fd `--changed-within 1d` | 27064 | 54.2 |
+| perm `-111` | atfind | 3014 | **32.0** |
+| | find `-perm -111` | 3014 | 38.0 |
+| | fd `--type executable` (nearest) | 3014 | 38.4 |
+| follow symlink dirs (`-L`) | atfind | 30570 | **12.8** |
+| | find `-L` | 30570 | 17.4 |
+| | fd `-L` | 30570 | 28.3 |
+| | rg `--follow` | 30570 | 22.6 |
+| ignore rules (`--ignore`) | atfind | 30014 | **15.6** |
+| | fd default | 30014 | 33.5 |
+| | rg `--files` | 30014 | 34.9 |
+| ignore + hidden (`--ignore --hidden`) | atfind | 30048 | **15.8** |
+| | fd `-H` | 30048 | 39.9 |
+| | rg `--hidden` | 30048 | 42.2 |
+| ignore (indexed) | atfind `--index` | 30014 | **3.5** |
+| follow (indexed) | atfind `--index` | 30570 | **5.9** |
+
+Notes and caveats:
+
+- **tmpfs, not the HDD.** This tree is warm in RAM, so absolute millisecond
+  numbers are much lower than real `/home` or `/usr` direct walks; use the table
+  for relative direct-walk overhead, not as home-disk timings. The existing
+  `/home` and `/usr` benchmark sections above remain the real-disk references.
+- **Scope by tool.** `find` has no `.gitignore` support (so it is absent from
+  ignore rows); `rg` has no size/mtime/perm filters; `fd` has no permission
+  filter (`--type executable` is the nearest equivalent, owner-exec semantics,
+  not exact `-perm`); `plocate` only searches a static name database and has no
+  metadata/ignore/follow filtering, so it is not applicable here. Counts matched
+  in every comparable row, including gitignore negation and hidden handling.
+- **Semantic notes.** atfind size units are binary (`1M` = 1 MiB) and `+N` is
+  strictly greater, while fd treats `1m` as 1,000,000 and `+` as inclusive;
+  file sizes were chosen away from boundaries so counts matched. Ignore support
+  is per-directory `.gitignore`/`.ignore`/`.fdignore` (not global excludes or
+  `.git/info/exclude`), validated against fd/rg on these rules. `--size`,
+  `--mtime` and `--perm` are direct-walk only; `--ignore`/`--follow` can be
+  indexed at build time.
+- **Indexed ignore/follow.** Building an ignore index took 16.8 ms and a follow
+  index 10.6 ms on this tree (5-run median, highly repetitive synthetic names,
+  so index bytes are not representative). Querying those indexes took 3.5 ms and
+  5.9 ms, respectively, versus 15.6 ms and 12.8 ms for the same atfind direct
+  walks and 22-40 ms for the other walkers. Follow traversal was optimized in
+  0.7.1 to `fstatat` only directories, symlinks, and unknown `d_type` entries
+  (down from 37.6 ms when every entry was stat'ed).

@@ -256,8 +256,9 @@ the header and +8 B per block (+8,472 B home, +3,448 B `/usr`).
     unresolvable targets are recorded as symlinks.
   - The chain arena is capped at 1,000,000 followed directories, depth is
     bounded by `AF_MAX_DEPTH` (1024), and paths by `AF_MAX_PATH` (65536).
-  - Metadata/ignore checks use `fstatat` only when required; normal traversal
-    keeps `d_type` fast path and only stats directories.
+  - Metadata filters stat each entry; `--follow` only needs `fstatat` for
+    directories, symlinks and unknown `d_type` (regular files keep the `d_type`
+    fast path), and normal walk/ignore traversal keeps the same fast path.
 - Build-time `--ignore` / `--follow` are recorded in two reserved format-v4
   header bits (`AF_F_IGNORE=256`, `AF_F_FOLLOW=512`) and the sidecar flag bit;
   unset flags leave v4 indexes byte-compatible. Queries adopt index build flags

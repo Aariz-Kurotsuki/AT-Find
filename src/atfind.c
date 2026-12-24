@@ -1864,7 +1864,9 @@ static int direct_walk(const char *root, const Matcher *m, Emit *e) {
                     unsigned char type = de->d_type;
                     struct stat est;
                     int have_stat = 0;
-                    int need_stat = matcher_has_meta(m) || g_follow_links || type == DT_UNKNOWN;
+                    int need_stat = matcher_has_meta(m) || type == DT_UNKNOWN ||
+                                    (g_follow_links &&
+                                     (type == DT_DIR || type == DT_LNK));
                     if (need_stat) {
                         int stflags = g_follow_links ? 0 : AT_SYMLINK_NOFOLLOW;
                         if (fstatat(fd, de->d_name, &est, stflags) == 0) {
@@ -3228,7 +3230,9 @@ static int build_index(const char *root_in, const char *index_path, int quiet,
                 unsigned char type = de->d_type;
                 struct stat est;
                 int have_stat = 0;
-                int need_stat = g_follow_links || type == DT_UNKNOWN;
+                int need_stat = type == DT_UNKNOWN ||
+                                (g_follow_links &&
+                                 (type == DT_DIR || type == DT_LNK));
                 if (need_stat) {
                     int stflags = g_follow_links ? 0 : AT_SYMLINK_NOFOLLOW;
                     if (fstatat(fd, de->d_name, &est, stflags) == 0) {
@@ -3692,7 +3696,7 @@ static int parse_type_arg(const char *v, uint16_t *mask) {
 
 static void usage(FILE *out) {
     fprintf(out,
-        "atfind 0.7.0 — ATLAS constellation file index\n"
+        "atfind 0.7.1 — ATLAS constellation file index\n"
         "\n"
         "Usage:\n"
         "  atfind [OPTIONS] PATTERN\n"
@@ -3972,7 +3976,7 @@ int main(int argc, char **argv) {
             usage(stdout);
             return 0;
         } else if (!strcmp(a, "--version") || !strcmp(a, "-v")) {
-            puts("atfind 0.7.0");
+            puts("atfind 0.7.1");
             return 0;
         } else if (!strcmp(a, "--")) {
             for (int j = i + 1; j < argc && npos < 2; j++) pos_args[npos++] = argv[j];
