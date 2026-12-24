@@ -525,7 +525,9 @@ v4 index format byte-compatible:
   future browser project; README and `atfind.1` updated; `docs/AUDIT.md` records
   the new bounds/caps; `tests/test_atfind.py::test_browser_interface` covers the
   whole surface. Normal and ASan+UBSan suites pass.
-- Version strings now 0.8.0.
+- Version strings now 0.8.0. `packaging/aur/PKGBUILD` builds from the pushed
+  `v0.8.0` tag archive and was validated with `makepkg -f`
+  (`atfind-0.8.0-1-x86_64.pkg.tar.zst`).
 
 Still deferred: content search, indexed metadata, query thread pool, watchers,
 global/`.git/info` excludes, AUR upload (account issue). The future file
