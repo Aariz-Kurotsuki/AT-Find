@@ -1,8 +1,8 @@
 # Arch packaging (AUR-ready)
 
-`PKGBUILD` builds `atfind` 0.7.1 from the published GitHub tag archive
-`v0.7.1` and verifies it with a pinned SHA-256 in `sha256sums` (no local
-tarball and no `SKIP`). The archive extracts to `AT-Find-0.7.1/`.
+`PKGBUILD` builds `atfind` 0.8.0 from the published GitHub tag archive
+`v0.8.0` and verifies it with a pinned SHA-256 in `sha256sums` (no local
+tarball and no `SKIP`). The archive extracts to `AT-Find-0.8.0/`.
 
 Validate locally from a temporary copy so makepkg's `src/` build directory cannot
 collide with the project's `src/` directory:
