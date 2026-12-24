@@ -272,3 +272,38 @@ the header and +8 B per block (+8,472 B home, +3,448 B `/usr`).
   build/filter/refresh, and combined follow+ignore behavior. Full suite passes
   under normal and ASan+UBSan builds (low-memory RLIMIT_AS skipped for sanitizer
   builds as before).
+
+## v0.8.0 file-browser interface pass
+
+- `--in DIR` resolves the directory against the index lexically first, then by
+  canonical `realpath`; components are matched against the directory table with
+  bounds checks. The subtree mask is one byte per directory and is capped at
+  64M directories; `--maxdepth` on scoped index queries is offset by the scoped
+  directory's depth (no absolute-depth leakage). Uncovered/outside directories
+  fall back to the bounded direct walk rooted at `DIR`.
+- `--session` is a local stdin/stdout JSON-lines server with no daemon/socket:
+  - Requests are read with a fixed 64 KiB line buffer (oversized lines are
+    drained and rejected without allocating unbounded memory); at most 256
+    object fields and 128 array items are accepted; recursion is not supported.
+  - The JSON parser validates escapes/UTF-8 surrogates, rejects control bytes,
+    non-integer numbers, wrong field types and malformed syntax, and frees all
+    partially parsed state on error. A malformed request replies with an error
+    and leaves the session alive.
+  - `list` uses a per-directory entry adjacency built from the validated
+    name-offset/occurrence tables (`index_ensure_offsets` + `index_ensure_occ`),
+    capped at 4M entries and 1M directories; larger or corrupt tables fall back
+    to a bounded `getdents64` filesystem listing. Responses are capped at
+    100000 entries with a `truncated` flag. Indexed listing validates path,
+    name-id and entry bounds on every entry.
+  - `search` builds the same `Matcher` and metadata/ignore/follow globals as
+    the CLI, reuses `query_open_index`/`direct_walk`, captures JSON output in a
+    bounded-per-request `open_memstream`, and supports `reload` to remap the
+    index after refresh. Invalid regex/flags/types produce error responses.
+  - The directory adjacency, scope mask, entry adjacency, and per-request
+    buffers are freed on reload/exit/error; sanitizer runs (ASan+UBSan) are
+    clean.
+- New regression coverage (`tests/test_atfind.py::test_browser_interface`)
+  covers `--in` parity/maxdepth/fallback/direct-walk, alias paths on follow
+  indexes, session ping/info/list/search/reload/EOF/quit, filesystem and walk
+  fallbacks (missing index, outside directory, metadata filters), ignore/hidden
+  toggles, malformed/oversized/invalid requests, and no-index sessions.

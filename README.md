@@ -54,8 +54,10 @@ atfind -l 1 '*.desktop'    # stop after N matches (0 = unlimited)
 atfind --count '*.c'       # number of matches
 atfind --json '*.desktop'  # JSON array of paths
 atfind -0 '*.c'            # NUL-delimited paths (for xargs -0)
+atfind --in ~/Projects '*.c'         # scope an indexed query to a subtree
 atfind --no-index '*.c'    # direct getdents64 walk (no index)
 atfind --status --json     # index info for statusline/other nodes
+atfind --session           # JSON-lines session for the future file browser
 ```
 
 Default index: `$ATFIND_INDEX` (legacy `$ATLAS_FIND_INDEX` still works), else
@@ -83,6 +85,14 @@ to cut loops and record them as links. Building an index with `--ignore` or
 `--refresh` preserve it; metadata-filter queries adopt an index's ignore/follow
 filters when walking. Missing or corrupt index falls back to a bounded direct
 walk; header bounds and every string/name access are checked.
+`--in DIR` scopes a query (and `--maxdepth`, relative to `DIR`) to a directory
+subtree; it resolves the directory in the index lexically first (so followed
+symlink aliases keep their indexed names) and falls back to a direct walk when
+`DIR` is outside or absent from the index. `--session` exposes a persistent
+JSON-lines stdin/stdout interface for the future ATLAS file browser: it keeps
+the index mapped, answers `list` from indexed occurrences (filesystem fallback
+when uncovered), runs scoped/indexed or direct-walk `search`, and `reload`s
+after refresh — no daemon, no socket.
 
 ## Safety & performance
 
@@ -149,9 +159,14 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for measured comparisons against
   `entries`, `dirs`, `names`, `blocks`, `index_bytes`, `build_ms`, `generation`)
   and `atfind --status --json`.
 - **Consumes:** root path and optional future frecency hints from shell/zoxide.
-- **Hook for other nodes:** call `atfind --json PATTERN` or read
-  `status.json`; both work without `atfind` running and with no daemon.
-- If the index is missing, all nodes still work; queries fall back to a walk.
+- **Hook for other nodes:** call `atfind --json PATTERN`, use
+  `atfind --in DIR` for subtree-scoped queries, or read `status.json`; all work
+  without `atfind` running and with no daemon.
+- **Future ATLAS file browser:** spawn `atfind --session` once and exchange
+  JSON lines for instant folder listing and scoped search from the same index;
+  see [docs/BROWSER-INTEGRATION.md](docs/BROWSER-INTEGRATION.md).
+- If the index is missing, all nodes still work; queries fall back to a walk
+  (and the session falls back to filesystem listing / direct-walk search).
 
 ## Limitations / next
 
@@ -175,6 +190,12 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for measured comparisons against
   multiple non-nested symlinks can be listed under each alias.
 - Indexes built with `--ignore` or `--follow` are rebuilt fully on `--refresh`
   (preserving those filters) instead of using the incremental sidecar.
+- The `--session` protocol is local-only (stdin/stdout pipes) and trusts the
+  spawning client; `list` reports at most 100000 entries per response (with a
+  `truncated` flag), and indexed `list` reflects index contents (an `--ignore`
+  index omits ignored/hidden entries). Metadata filters force the session's
+  `search` to a direct walk. Protocol details are in
+  [docs/BROWSER-INTEGRATION.md](docs/BROWSER-INTEGRATION.md).
 - Index is a snapshot. Run `--refresh` manually, from a shell hook, or enable
   the optional systemd user timer with `make install-timer`: it runs
   `atfind --refresh --quiet` at idle I/O priority after 2 minutes and every

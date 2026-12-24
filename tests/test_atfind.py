@@ -429,6 +429,259 @@ def test_filters_ignore_follow():
           "refresh_new.txt" in got, True)
 
 
+def test_browser_interface():
+    env = base_env()
+    BT = TMP / "browser-tree"
+    (BT / "deep" / "more").mkdir(parents=True)
+    (BT / "a.txt").write_text("a")
+    (BT / "b.log").write_text("b")
+    (BT / "deep" / "c.txt").write_text("hello")
+    (BT / "deep" / "more" / "d.txt").write_text("d")
+    (BT / ".dot").write_text("x")
+    (BT / ".gitignore").write_text("*.log\n")
+    os.chmod(BT / "a.txt", 0o600)
+    os.symlink("deep", BT / "alias")
+    ext = TMP / "browser-external"
+    ext.mkdir()
+    (ext / "outside.txt").write_text("o")
+    bidx = TMP / "browser.bin"
+    fidx = TMP / "browser-follow.bin"
+
+    def rel_b(paths, base):
+        out = []
+        for p in paths.splitlines():
+            p = p.strip()
+            if not p:
+                continue
+            out.append(os.path.relpath(p, base))
+        return sorted(out)
+
+    r = run(["--quiet", "--build", BT, "--index", bidx], env=env)
+    check("browser build rc", r.returncode, 0)
+    r = run(["--quiet", "--build", BT, "--follow", "--index", fidx], env=env)
+    check("browser follow build rc", r.returncode, 0)
+
+    # --- --in scoped indexed queries ---
+    r = run(["--index", bidx, "--in", BT / "deep", "-t", "f", "*"], env=env)
+    check("in scoped files", rel_b(r.stdout, BT / "deep"),
+          ["c.txt", "more/d.txt"])
+    r = run(["--index", bidx, "--in", BT / "deep", "-d", "1", "*"], env=env)
+    check("in scoped maxdepth 1", rel_b(r.stdout, BT / "deep"),
+          ["c.txt", "more"])
+    r = run(["--index", bidx, "--in", BT / "deep", "-d", "0", "--count", "*"], env=env)
+    check("in scoped maxdepth 0", r.stdout.strip(), "0")
+    r = run(["--index", bidx, "--in", BT, "--count", "*"], env=env)
+    all_count = run(["--index", bidx, "--count", "*"], env=env).stdout.strip()
+    check("in root == full", r.stdout.strip(), all_count)
+    # Alias path keeps indexed alias name on a follow index.
+    r = run(["--index", fidx, "--in", BT / "alias", "-t", "f", "*"], env=env)
+    check("in follow alias paths", rel_b(r.stdout, BT),
+          ["alias/c.txt", "alias/more/d.txt"])
+    # Outside the index root falls back to a direct walk.
+    r = run(["--index", bidx, "--in", ext, "*"], env=env)
+    check("in outside fallback", rel_b(r.stdout, ext), ["outside.txt"])
+    check("in outside fallback stderr", "not covered" in r.stderr, True)
+    # --in also scopes direct walks.
+    r = run(["--no-index", "--in", BT / "deep", "-t", "f", "*"], env=env)
+    check("in direct walk", rel_b(r.stdout, BT / "deep"), ["c.txt", "more/d.txt"])
+    r = run(["--index", bidx, "--in", TMP / "does-not-exist", "*"], env=env)
+    check("in missing dir rc", r.returncode != 0, True)
+
+    # --- session protocol ---
+    def start_session(idx):
+        return subprocess.Popen(
+            [str(BIN), "--index", str(idx), "--session"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, env=env)
+
+    def send(proc, obj):
+        proc.stdin.write(json.dumps(obj) + "\n")
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError("session closed unexpectedly")
+        return json.loads(line)
+
+    proc = start_session(bidx)
+    try:
+        r = send(proc, {"op": "ping"})
+        check("session ping", r.get("ok") and r.get("version") == "0.8.0", True)
+        r = send(proc, {"op": "info"})
+        check("session info present", r.get("present"), True)
+        check("session info root", r.get("root"), str(BT))
+
+        r = send(proc, {"op": "list", "dir": str(BT)})
+        names = [e["name"] for e in r["entries"]]
+        check("session list source", r.get("source"), "index")
+        check("session list names sorted",
+              names, [".dot", ".gitignore", "a.txt", "alias", "b.log", "deep"])
+        types = {e["name"]: e["type"] for e in r["entries"]}
+        check("session list types", (types["deep"], types["alias"], types["a.txt"]),
+              ("d", "l", "f"))
+        check("session list path", r["entries"][2]["path"], str(BT / "a.txt"))
+
+        r = send(proc, {"op": "list", "dir": str(BT / "deep"), "limit": 1})
+        check("session list limit", (r["count"], r.get("truncated")), (1, True))
+        check("session list limit name", r["entries"][0]["name"], "c.txt")
+
+        r = send(proc, {"op": "list", "dir": str(ext)})
+        check("session list fs fallback", r.get("source"), "filesystem")
+        check("session list fs entries", [e["name"] for e in r["entries"]],
+              ["outside.txt"])
+
+        r = send(proc, {"op": "search", "pattern": "*.txt", "in": str(BT / "deep")})
+        check("session search scoped", r.get("source"), "index")
+        check("session search scoped results", rel_b("\n".join(r["results"]), BT / "deep"),
+              ["c.txt", "more/d.txt"])
+        r = send(proc, {"op": "search", "pattern": "*.txt", "in": str(BT / "deep"),
+                        "maxdepth": 1})
+        check("session search scoped maxdepth", rel_b("\n".join(r["results"]), BT / "deep"),
+              ["c.txt"])
+        r = send(proc, {"op": "search", "pattern": "abc", "in": str(BT / "deep"),
+                        "regex": True})
+        check("session search regex", r.get("count"), 0)
+        r = send(proc, {"op": "search", "pattern": "C.TXT", "in": str(BT / "deep")})
+        check("session search smart-case", r.get("count"), 0)
+        r = send(proc, {"op": "search", "pattern": "C.TXT", "ignore_case": True,
+                        "in": str(BT / "deep")})
+        check("session search ignore_case", r.get("count"), 1)
+        r = send(proc, {"op": "search", "pattern": "*.txt", "limit": 1})
+        check("session search limit", r.get("count"), 1)
+        r = send(proc, {"op": "search", "pattern": "*.log", "exclude": ["b.log"]})
+        check("session search exclude", r.get("count"), 0)
+        r = send(proc, {"op": "search", "pattern": "outside", "in": str(ext)})
+        check("session search walk fallback", r.get("source"), "walk")
+        check("session search walk result", r.get("count"), 1)
+
+        # Metadata filters fall back to a direct walk.
+        r = send(proc, {"op": "search", "pattern": "*", "type": "f",
+                        "in": str(BT / "deep"), "size": "5c"})
+        check("session search size", r.get("source"), "walk")
+        check("session search size result", rel_b("\n".join(r["results"]), BT / "deep"),
+              ["c.txt"])
+        r = send(proc, {"op": "search", "pattern": "*", "type": "f",
+                        "in": str(BT), "perm": "600"})
+        check("session search perm", rel_b("\n".join(r["results"]), BT), ["a.txt"])
+        # Ignore rules + hidden toggle on a non-ignore index.
+        r = send(proc, {"op": "search", "pattern": "*", "type": "f",
+                        "in": str(BT), "ignore": True})
+        check("session search ignore", rel_b("\n".join(r["results"]), BT),
+              ["a.txt", "deep/c.txt", "deep/more/d.txt"])
+        r = send(proc, {"op": "search", "pattern": "*", "type": "f",
+                        "in": str(BT), "ignore": True, "hidden": True})
+        check("session search ignore+hidden", ".gitignore" in
+              [os.path.basename(x) for x in r["results"]], True)
+        check("session search ignore+hidden still skips log", ".dot" in
+              [os.path.basename(x) for x in r["results"]], True)
+
+        # Bad requests keep the session alive.
+        proc.stdin.write("not json\n")
+        proc.stdin.flush()
+        r = json.loads(proc.stdout.readline())
+        check("session bad json", r.get("ok"), False)
+        r = send(proc, {"op": "search"})
+        check("session missing pattern", r.get("ok"), False)
+        r = send(proc, {"op": "search", "pattern": "x", "limit": -1})
+        check("session bad limit", r.get("ok"), False)
+        r = send(proc, {"op": "search", "pattern": "x", "exact": True, "regex": True})
+        check("session incompatible flags", r.get("ok"), False)
+        r = send(proc, {"op": "list", "dir": str(TMP / "nope")})
+        check("session list missing dir", r.get("ok"), False)
+        r = send(proc, {"op": "bogus"})
+        check("session unknown op", r.get("ok"), False)
+        r = send(proc, {"op": "ping"})
+        check("session alive after errors", r.get("ok"), True)
+
+        # Rebuild index, then reload picks it up without restarting.
+        (BT / "fresh.txt").write_text("new")
+        r2 = run(["--quiet", "--build", BT, "--index", bidx], env=env)
+        check("session rebuild rc", r2.returncode, 0)
+        r = send(proc, {"op": "reload"})
+        check("session reload", r.get("ok") and r.get("present"), True)
+        r = send(proc, {"op": "search", "pattern": "fresh.txt"})
+        check("session sees reloaded entry", r.get("count"), 1)
+        check("session search after reload source", r.get("source"), "index")
+        r = send(proc, {"op": "quit"})
+        check("session quit", r.get("ok"), True)
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    check("session exit rc", proc.returncode, 0)
+
+    # Follow index: session list/search on an alias path keeps indexed alias names.
+    fproc = start_session(fidx)
+    try:
+        r = send(fproc, {"op": "list", "dir": str(BT / "alias")})
+        check("session alias list dir", r.get("dir"), str(BT / "alias"))
+        check("session alias list names", [e["name"] for e in r["entries"]],
+              ["c.txt", "more"])
+        r = send(fproc, {"op": "search", "pattern": "*", "in": str(BT / "alias")})
+        check("session alias search paths",
+              all(("/alias/" in p) for p in r["results"]), True)
+        send(fproc, {"op": "quit"})
+    finally:
+        try:
+            fproc.stdin.close()
+        except Exception:
+            pass
+        try:
+            fproc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            fproc.kill()
+            fproc.wait()
+
+    # Oversized request is rejected without killing the session.
+    lproc = start_session(bidx)
+    try:
+        lproc.stdin.write('{"op":"ping","x":"' + "a" * 70000 + '"}\n')
+        lproc.stdin.flush()
+        r = json.loads(lproc.stdout.readline())
+        check("session long line rejected", r.get("ok"), False)
+        r = send(lproc, {"op": "ping"})
+        check("session alive after long line", r.get("ok"), True)
+        lproc.stdin.close()
+        lproc.wait(timeout=5)
+    finally:
+        try:
+            lproc.stdin.close()
+        except Exception:
+            pass
+        if lproc.poll() is None:
+            lproc.kill()
+            lproc.wait()
+    check("session EOF without quit rc", lproc.returncode, 0)
+
+    # Without a valid index the session still lists and walks.
+    nsess = start_session(TMP / "missing.bin")
+    try:
+        r = send(nsess, {"op": "info"})
+        check("session no index info", r.get("present"), False)
+        r = send(nsess, {"op": "list", "dir": str(BT)})
+        check("session no index list", r.get("source"), "filesystem")
+        check("session no index list count", r.get("count") >= 5, True)
+        r = send(nsess, {"op": "search", "pattern": "*.txt", "in": str(BT / "deep")})
+        check("session no index search", r.get("source"), "walk")
+        check("session no index search count", r.get("count"), 2)
+        send(nsess, {"op": "quit"})
+    finally:
+        try:
+            nsess.stdin.close()
+        except Exception:
+            pass
+        try:
+            nsess.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            nsess.kill()
+            nsess.wait()
+
+
 def binary_has_sanitizer():
     try:
         out = subprocess.run(["ldd", str(BIN)], capture_output=True, text=True).stdout
@@ -474,6 +727,7 @@ def main():
         test_concurrent_refresh()
         test_atomic_failure()
         test_filters_ignore_follow()
+        test_browser_interface()
         test_low_memory()
     finally:
         cleanup()

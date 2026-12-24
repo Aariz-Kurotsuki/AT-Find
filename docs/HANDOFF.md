@@ -494,3 +494,39 @@ and the default index layout unchanged:
 Still deferred: content search, indexed size/mtime/permission metadata (would
 grow the index/format), query thread pool, watchers, `.git/info/exclude` /
 global excludes, AUR upload (account issue).
+
+---
+
+## Addendum: 0.8.0 file-browser interface
+
+Prepared the atfind side of the future ATLAS file browser while keeping the
+v4 index format byte-compatible:
+
+- **`--in DIR`**: directory-scoped queries for terminal/scripts and the
+  browser's per-folder search. Index queries filter occurrences to the subtree
+  via a per-directory inclusion mask; resolution tries lexical paths first
+  (preserving followed symlink alias names) then canonical `realpath`, and
+  falls back to a direct walk rooted at `DIR` when not covered. `--maxdepth`
+  is relative to the scoped directory. Works with index build-time
+  ignore/follow flags and metadata filters (which still walk directly).
+- **`--session`**: persistent JSON-lines protocol over stdin/stdout, no daemon
+  or socket. Operations: `ping`, `info`, `reload`, `list`, `search`, `quit`.
+  - `list` serves immediate folder children from a lazily built per-directory
+    entry adjacency (sorted bytewise, with type and full path; cap 100000 per
+    response + `truncated`) and falls back to a bounded filesystem listing when
+    the index is missing/too large/uncovered.
+  - `search` accepts the CLI matcher/filter fields (`pattern`, `in`, `type`,
+    `exclude`, `limit`, `maxdepth`, `exact`, `regex`, `path`, `ignore_case`,
+    `hidden`, `ignore`, `no_ignore`, `follow`, `size`, `mtime`, `perm`) and
+    reuses the same index/direct-walk engines; results are full paths.
+  - `reload` remaps the index after `--refresh`/timer updates without
+    restarting the browser.
+- **Docs/tests:** `docs/BROWSER-INTEGRATION.md` documents the protocol for the
+  future browser project; README and `atfind.1` updated; `docs/AUDIT.md` records
+  the new bounds/caps; `tests/test_atfind.py::test_browser_interface` covers the
+  whole surface. Normal and ASan+UBSan suites pass.
+- Version strings now 0.8.0.
+
+Still deferred: content search, indexed metadata, query thread pool, watchers,
+global/`.git/info` excludes, AUR upload (account issue). The future file
+browser itself is still a separate project.

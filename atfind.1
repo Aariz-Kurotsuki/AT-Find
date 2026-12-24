@@ -1,4 +1,4 @@
-.TH ATFIND 1 "2026-12-24" "atfind 0.7.1" "User Commands"
+.TH ATFIND 1 "2026-12-24" "atfind 0.8.0" "User Commands"
 .SH NAME
 atfind \- compact, fast filename index for the ATLAS constellation
 .SH SYNOPSIS
@@ -13,6 +13,9 @@ atfind \- compact, fast filename index for the ATLAS constellation
 .br
 .B atfind
 \fB\-\-status\fR [\fB\-\-json\fR]
+.br
+.B atfind
+\fB\-\-session\fR [\fB\-\-index\fR \fIFILE\fR]
 .SH DESCRIPTION
 .B atfind
 searches a user-owned mmap-able index of file and directory names under a
@@ -192,8 +195,35 @@ Print results as a JSON array (query) or index status as a JSON object
 (with
 .BR \-\-status ).
 .TP
+.BI \-\-in " DIR"
+Scope the query to
+.I DIR
+and its subtree. With an index, occurrences are filtered to the matching
+directory subtree (paths are still printed as full indexed paths, and
+.B \-\-maxdepth
+is relative to
+.IR DIR ).
+If
+.I DIR
+is outside the index or absent from it, atfind falls back to a direct walk
+rooted at
+.IR DIR .
+.TP
 .B \-\-no-index
 Walk the directory tree directly instead of using the index.
+.TP
+.B \-\-session
+Run a persistent JSON-lines session on stdin/stdout for the future ATLAS
+file browser (see
+.BR "SESSION PROTOCOL" ).
+Keeps the index mapped and provides instant folder listing and scoped search
+without a daemon or socket. Cannot be combined with a pattern,
+.BR \-\-count ,
+.BR \-\-null ,
+.BR \-\-build ,
+.BR \-\-refresh ,
+or
+.BR \-\-status .
 .TP
 .BI \-\-index " FILE"
 Use
@@ -254,6 +284,101 @@ incremental sidecar does not record ignore contexts or followed directories.
 .B \-\-status
 Print information about the index (root, format, profile, counts, size).
 Returns nonzero if the index is missing or invalid.
+.SH SESSION PROTOCOL
+With
+.BR \-\-session ,
+atfind reads one JSON object per line from stdin and writes one JSON object
+per line to stdout (flushed immediately). Blank lines are ignored, a request
+longer than 64 KiB is rejected, and EOF or
+.B quit
+exits with status 0.
+Each response has
+.B ok
+(true or false); failed requests include
+.BR error .
+Supported operations:
+.TP
+.BI { "op" : "ping" }
+Returns
+.B pong
+and the version.
+.TP
+.BI { "op" : "info" }
+Returns index presence, path, root, format, profile, entry/dir/name/block
+counts, size, and the build-time
+.B ignore
+and
+.B follow
+flags.
+.TP
+.BI { "op" : "reload" }
+Reopens the index from disk, dropping cached directory adjacency. Useful
+after the optional refresh timer rewrites the index. The session keeps
+working with filesystem fallback if the index is missing or invalid.
+.TP
+.BI { "op" : "list" , "dir" : PATH , "limit" : N }
+Lists the immediate children of
+.IR PATH .
+With a valid index the entries come from the index
+.RB ( "source" : "index" ),
+so no filesystem reads are needed for the directory itself; otherwise atfind
+falls back to a bounded
+.BR getdents64 (2)
+listing
+.RB ( "source" : "filesystem" ).
+Entries are sorted bytewise by name and contain
+.BR name ,
+.B path
+and one-letter
+.B type
+.RB ( f ", " d ", " l ", " p ", " s ", " c ", " b ", or " ? ).
+At most 100000 entries are returned; when more exist,
+.B truncated
+is true.
+.TP
+.BI { "op" : "search" , "pattern" : PATTERN
+... }
+Runs the same matcher and filters as the command line. Supported fields:
+.BR pattern " (required),"
+.BR in ","
+.BR type ","
+.BR exclude " (array of globs),"
+.BR limit ","
+.BR maxdepth ","
+.BR exact ","
+.BR regex ","
+.BR path ","
+.BR ignore_case ","
+.BR hidden ","
+.BR ignore ","
+.BR no_ignore ","
+.BR follow ","
+.BR size ","
+.BR mtime ","
+and
+.BR perm .
+The response contains
+.BR count ,
+.BR source
+.RB ( "index" " or " "walk" ),
+and a JSON array of full paths in
+.BR results .
+.B in
+scopes indexed queries by directory subtree exactly like
+.BR \-\-in ;
+metadata filters, ignore/follow requests that the index cannot represent, or
+an uncovered directory fall back to a direct walk.
+Unknown fields are ignored; fields with invalid types or values, malformed
+JSON, and unknown operations return an error response without closing the
+session.
+.TP
+.BI { "op" : "quit" }
+Replies with
+.B bye
+and exits the session.
+.PP
+The session is intended for a locally spawned child process (no network
+listener, no socket, no daemon). It never searches file contents.
 .SH INDEX FORMAT
 The on-disk format is version 4:
 a header, root path, block directory with per-block checksums, directory

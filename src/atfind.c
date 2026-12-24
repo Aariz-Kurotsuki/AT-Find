@@ -1,5 +1,5 @@
 /*
- * atfind 0.6 — a compact, fast, safe filename index for the ATLAS constellation.
+ * atfind 0.8 — a compact, fast, safe filename index for the ATLAS constellation.
  *
  * Index format v4 (v3 layout + per-section checksums):
  *   header + root path + block directory (offsets + per-block checksums) +
@@ -1151,6 +1151,254 @@ static int build_path_buf(AfIndex *ix, uint32_t dir_id, const char *ename, size_
     return (int)pos;
 }
 
+/* ---------- directory resolution / subtree scope (index-backed) ---------- */
+
+typedef struct {
+    uint32_t *off;    /* dir_count + 1: children range per directory */
+    uint32_t *child;  /* child dir ids grouped by parent */
+} DirAdj;
+
+static void dir_adj_free(DirAdj *a) {
+    if (!a) return;
+    free(a->off);
+    free(a->child);
+    memset(a, 0, sizeof *a);
+}
+
+static int dir_adj_build(AfIndex *ix, DirAdj *a) {
+    memset(a, 0, sizeof *a);
+    if (!index_ensure_dirs(ix)) return 0;
+    uint64_t nd64 = ix->h->dir_count;
+    if (nd64 == 0 || nd64 > UINT32_MAX) return 0;
+    uint32_t nd = (uint32_t)nd64;
+    uint32_t root = ix->h->root_id;
+    if (root >= nd) return 0;
+    uint32_t *off = calloc((size_t)nd + 1, sizeof *off);
+    if (!off) return 0;
+    for (uint32_t i = 0; i < nd; i++) {
+        if (i == root) continue;
+        uint32_t par = ix->dirs[i].parent;
+        if (par >= nd) { free(off); return 0; }
+        off[par + 1]++;
+    }
+    for (uint32_t i = 0; i < nd; i++) {
+        if (off[i + 1] > UINT32_MAX - off[i]) { free(off); return 0; }
+        off[i + 1] += off[i];
+    }
+    if (off[nd] != nd - 1) { free(off); return 0; }
+    size_t nchild = nd > 1 ? (size_t)(nd - 1) : 1;
+    uint32_t *child = malloc(nchild * sizeof *child);
+    uint32_t *cur = malloc((size_t)nd * sizeof *cur);
+    if (!child || !cur) { free(off); free(child); free(cur); return 0; }
+    memcpy(cur, off, (size_t)nd * sizeof *cur);
+    for (uint32_t i = 0; i < nd; i++) {
+        if (i == root) continue;
+        uint32_t par = ix->dirs[i].parent;
+        child[cur[par]++] = i;
+    }
+    free(cur);
+    a->off = off;
+    a->child = child;
+    return 1;
+}
+
+static int index_dir_name_eq(AfIndex *ix, uint32_t dir_id, const char *name, size_t nlen,
+                             int *corrupt) {
+    if (dir_id >= ix->h->dir_count) { *corrupt = 1; return 0; }
+    uint32_t nid = ix->dirs[dir_id].name_id;
+    if (nid >= ix->h->name_count) { *corrupt = 1; return 0; }
+    char nb[AF_MAX_NAME + 1];
+    size_t nl = 0;
+    if (!index_get_name(ix, nid, nb, &nl)) { *corrupt = 1; return 0; }
+    return nl == nlen && memcmp(nb, name, nlen) == 0;
+}
+
+/* Normalize an absolute path lexically (collapse //, ., ..) without resolving
+ * symlinks. Returns a malloc'd path or NULL on failure. */
+static char *lexical_abs(const char *path) {
+    if (!path || !*path) return NULL;
+    size_t plen = strlen(path);
+    char *full = NULL;
+    if (path[0] == '/') {
+        full = strdup(path);
+        if (!full) return NULL;
+    } else {
+        char *cwd = getcwd(NULL, 0);
+        if (!cwd) return NULL;
+        size_t cl = strlen(cwd);
+        if (cl > (size_t)AF_MAX_PATH * 2 || plen > (size_t)AF_MAX_PATH * 2) {
+            free(cwd);
+            return NULL;
+        }
+        full = malloc(cl + plen + 2);
+        if (!full) { free(cwd); return NULL; }
+        memcpy(full, cwd, cl);
+        full[cl] = '/';
+        memcpy(full + cl + 1, path, plen + 1);
+        free(cwd);
+    }
+    size_t fl = strlen(full);
+    if (fl > (size_t)AF_MAX_PATH * 2) { free(full); return NULL; }
+    char *out = malloc(fl + 2);
+    if (!out) { free(full); return NULL; }
+    size_t ol = 0;
+    out[ol++] = '/';
+    const char *p = full;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *s0 = p;
+        while (*p && *p != '/') p++;
+        size_t l = (size_t)(p - s0);
+        if (l == 1 && s0[0] == '.') continue;
+        if (l == 2 && s0[0] == '.' && s0[1] == '.') {
+            while (ol > 1 && out[ol - 1] != '/') ol--;
+            if (ol > 1) ol--;
+            continue;
+        }
+        if (ol > 1) out[ol++] = '/';
+        memcpy(out + ol, s0, l);
+        ol += l;
+    }
+    out[ol] = 0;
+    free(full);
+    return out;
+}
+
+/* Walk relative path components from the index root. */
+static int index_resolve_rel(AfIndex *ix, const DirAdj *adj, const char *rel,
+                             uint32_t *id_out) {
+    uint32_t nd = (uint32_t)ix->h->dir_count;
+    uint32_t cur = ix->h->root_id;
+    const char *q = rel;
+    while (*q) {
+        while (*q == '/') q++;
+        if (!*q) break;
+        const char *start = q;
+        while (*q && *q != '/') q++;
+        size_t clen = (size_t)(q - start);
+        if (clen == 0) continue;
+        if (clen > AF_MAX_NAME) return 0;
+        int found = 0, corrupt = 0;
+        uint32_t begin = adj->off[cur], end = adj->off[cur + 1];
+        if (begin > end || end > nd) return -1;
+        for (uint32_t k = begin; k < end; k++) {
+            uint32_t cid = adj->child[k];
+            if (cid >= nd) return -1;
+            int eq = index_dir_name_eq(ix, cid, start, clen, &corrupt);
+            if (corrupt) return -1;
+            if (eq) { cur = cid; found = 1; break; }
+        }
+        if (!found) return 0;
+    }
+    *id_out = cur;
+    return 1;
+}
+
+/* Resolve a directory path to a directory id inside the index.
+ * Tries lexical matching first (so followed symlink aliases inside the index
+ * keep their indexed paths), then a canonical realpath fallback.
+ * Returns 1 when found, 0 when outside/not present in the index, -1 if corrupt. */
+static int index_resolve_dir(AfIndex *ix, const DirAdj *adj, const char *path,
+                             uint32_t *id_out) {
+    if (!path || !*path) return 0;
+    if (!index_ensure_dirs(ix)) return -1;
+    uint64_t nd64 = ix->h->dir_count;
+    if (nd64 == 0 || nd64 > UINT32_MAX) return -1;
+    uint32_t root = ix->h->root_id;
+    if (root >= (uint32_t)nd64) return -1;
+    char *rootraw = strndup(ix->root, ix->h->root_len);
+    if (!rootraw) return -1;
+    size_t rlen = strlen(rootraw);
+    while (rlen > 1 && rootraw[rlen - 1] == '/') rootraw[--rlen] = 0;
+
+    int result = 0;
+    const char *rel = NULL;
+    char *lex = lexical_abs(path);
+    if (lex) {
+        if (strcmp(lex, rootraw) == 0) {
+            *id_out = root;
+            result = 1;
+        } else if (rlen == 1 && rootraw[0] == '/' && lex[0] == '/') {
+            rel = lex + 1;
+        } else if (strlen(lex) > rlen && !strncmp(lex, rootraw, rlen) &&
+                   lex[rlen] == '/') {
+            rel = lex + rlen + 1;
+        }
+        if (!result && rel) result = index_resolve_rel(ix, adj, rel, id_out);
+        free(lex);
+    }
+    if (result == 0) {
+        char *target = realpath(path, NULL);
+        char *rootreal = realpath(rootraw, NULL);
+        if (target && rootreal) {
+            size_t rrlen = strlen(rootreal);
+            while (rrlen > 1 && rootreal[rrlen - 1] == '/') rootreal[--rrlen] = 0;
+            rel = NULL;
+            if (strcmp(target, rootreal) == 0) {
+                *id_out = root;
+                result = 1;
+            } else if (rrlen == 1 && rootreal[0] == '/' && target[0] == '/') {
+                rel = target + 1;
+            } else if (strlen(target) > rrlen && !strncmp(target, rootreal, rrlen) &&
+                       target[rrlen] == '/') {
+                rel = target + rrlen + 1;
+            }
+            if (!result && rel) result = index_resolve_rel(ix, adj, rel, id_out);
+        }
+        free(target);
+        free(rootreal);
+    }
+    free(rootraw);
+    return result;
+}
+
+/* Build an inclusion mask for the subtree rooted at start_id.
+ * Caller owns *scope_out. Returns 0 on success, -1 on error. */
+static int index_scope_mark(AfIndex *ix, const DirAdj *adj, uint32_t start_id,
+                            uint8_t **scope_out) {
+    *scope_out = NULL;
+    uint64_t nd64 = ix->h->dir_count;
+    if (nd64 == 0 || nd64 > (64u * 1024u * 1024u) || nd64 > SIZE_MAX) return -1;
+    size_t nd = (size_t)nd64;
+    if (start_id >= nd) return -1;
+    uint8_t *mark = calloc(nd, 1);
+    if (!mark) return -1;
+    size_t cap = 64, sp = 0;
+    uint32_t *stack = malloc(cap * sizeof *stack);
+    if (!stack) { free(mark); return -1; }
+    mark[start_id] = 1;
+    stack[sp++] = start_id;
+    while (sp > 0) {
+        uint32_t cur = stack[--sp];
+        if (cur >= nd) goto fail;
+        uint32_t begin = adj->off[cur], end = adj->off[cur + 1];
+        if (begin > end || end > nd) goto fail;
+        for (uint32_t k = begin; k < end; k++) {
+            uint32_t c = adj->child[k];
+            if (c >= nd) goto fail;
+            if (mark[c]) continue;
+            mark[c] = 1;
+            if (sp == cap) {
+                if (cap > SIZE_MAX / 2 / sizeof *stack) goto fail;
+                size_t ncap = cap * 2;
+                uint32_t *ns = realloc(stack, ncap * sizeof *ns);
+                if (!ns) goto fail;
+                stack = ns;
+                cap = ncap;
+            }
+            stack[sp++] = c;
+        }
+    }
+    free(stack);
+    *scope_out = mark;
+    return 0;
+fail:
+    free(stack);
+    free(mark);
+    return -1;
+}
+
 /* ---------- query ---------- */
 
 typedef struct {
@@ -1163,21 +1411,30 @@ typedef struct {
     int done;
     char *pathbuf;
     size_t pathcap;
+    FILE *out;                /* output stream, NULL = stdout */
+    const uint8_t *dir_scope; /* optional per-dir mask for indexed queries */
+    uint32_t depth_base;      /* index depth of the scope root */
 } Emit;
 
-static void print_json_string(const char *s);
+static FILE *emit_out(const Emit *e) {
+    return (e && e->out) ? e->out : stdout;
+}
+
+static void print_json_string(FILE *out, const char *s);
 
 static int emit_path(Emit *e, const char *path) {
+    FILE *out = emit_out(e);
     if (e->json) {
-        if (!e->first) putchar(',');
+        if (!e->first) fputc(',', out);
         e->first = 0;
-        putchar('\n');
-        print_json_string(path);
+        fputc('\n', out);
+        print_json_string(out, path);
     } else if (e->null_out) {
-        fputs(path, stdout);
-        putchar('\0');
+        fputs(path, out);
+        fputc('\0', out);
     } else {
-        puts(path);
+        fputs(path, out);
+        fputc('\n', out);
     }
     return 0;
 }
@@ -1194,7 +1451,8 @@ static int emit_occurrences(AfIndex *ix, uint32_t nid, const char *name, size_t 
     int need_path = m->path || m->has_path_excl || !e->count_only;
 
     /* Fast count path: no per-occurrence work when filters don't apply. */
-    if (e->count_only && !m->path && !m->has_path_excl && !m->has_maxdepth) {
+    if (e->count_only && !m->path && !m->has_path_excl && !m->has_maxdepth &&
+        !e->dir_scope) {
         if (any_type && e->limit == 0) {
             e->count += (uint64_t)(end - start);
             return 0;
@@ -1204,6 +1462,7 @@ static int emit_occurrences(AfIndex *ix, uint32_t nid, const char *name, size_t 
             uint32_t packed = ix->occ[i];
             uint32_t dir_id = packed >> 4;
             if (dir_id >= ix->h->dir_count) return -1;
+            if (e->dir_scope && !e->dir_scope[dir_id]) continue;
             if (any_type || matcher_type_ok(m, packed & 0x0Fu)) {
                 e->count++;
                 if (e->limit && e->count >= e->limit) { e->done = 1; break; }
@@ -1218,9 +1477,13 @@ static int emit_occurrences(AfIndex *ix, uint32_t nid, const char *name, size_t 
         uint32_t packed = ix->occ[i];
         uint32_t dir_id = packed >> 4;
         if (dir_id >= ix->h->dir_count) return -1;
+        if (e->dir_scope && !e->dir_scope[dir_id]) continue;
         if (!any_type && !matcher_type_ok(m, packed & 0x0Fu)) continue;
-        if (m->has_maxdepth &&
-            (uint64_t)ix->dir_depths[dir_id] + 1 > m->maxdepth) continue;
+        if (m->has_maxdepth) {
+            uint64_t ad = ix->dir_depths[dir_id];
+            if (ad < e->depth_base) continue;
+            if (ad - e->depth_base + 1 > m->maxdepth) continue;
+        }
         if (need_path) {
             int plen = build_path_buf(ix, dir_id, name, nlen, &e->pathbuf, &e->pathcap);
             if (plen < 0) return -1;
@@ -1278,27 +1541,26 @@ typedef struct {
     Emit *e;
 } WalkCtx;
 
-static int query_index(const char *index_path, const Matcher *m, Emit *e) {
-    AfIndex ix;
-    if (!index_open(index_path, &ix)) return -1;
+static int query_open_index(AfIndex *ix, const Matcher *m, Emit *e) {
+    FILE *out = emit_out(e);
     int rc = 0;
 
-    if (e->json && !e->count_only) putchar('[');
+    if (e->json && !e->count_only) fputc('[', out);
     e->first = 1;
     e->count = 0;
     e->done = 0;
 
     if (m->exact && !m->icase && !m->wildcard && !m->path && !m->regex) {
         uint32_t nid = 0;
-        int r = exact_find_name(&ix, m->pat, m->len, &nid);
+        int r = exact_find_name(ix, m->pat, m->len, &nid);
         if (r < 0) {
             fprintf(stderr, "atfind: corrupt index dictionary\n");
             rc = 1;
         } else if (r == 1) {
             char nb[AF_MAX_NAME + 1];
             size_t nl = 0;
-            if (!index_get_name(&ix, nid, nb, &nl) ||
-                emit_occurrences(&ix, nid, nb, nl, m, e) != 0) {
+            if (!index_get_name(ix, nid, nb, &nl) ||
+                emit_occurrences(ix, nid, nb, nl, m, e) != 0) {
                 fprintf(stderr, "atfind: corrupt index occurrence table\n");
                 rc = 1;
             }
@@ -1306,8 +1568,8 @@ static int query_index(const char *index_path, const Matcher *m, Emit *e) {
     } else {
         char name[AF_MAX_NAME + 1];
         BlockDec d;
-        for (uint64_t b = 0; b < ix.h->block_count && rc == 0 && !e->done; b++) {
-            if (!dec_init(&ix, b, &d)) { rc = 1; break; }
+        for (uint64_t b = 0; b < ix->h->block_count && rc == 0 && !e->done; b++) {
+            if (!dec_init(ix, b, &d)) { rc = 1; break; }
             uint64_t base = b * AF_BLOCK_SIZE;
             uint32_t idx = 0;
             for (;;) {
@@ -1318,7 +1580,7 @@ static int query_index(const char *index_path, const Matcher *m, Emit *e) {
                 if (!matcher_excluded_name(m, name, nlen) &&
                     (m->path || matcher_matches(m, name, nlen))) {
                     uint32_t nid = (uint32_t)(base + idx);
-                    if (emit_occurrences(&ix, nid, name, nlen, m, e) != 0) { rc = 1; break; }
+                    if (emit_occurrences(ix, nid, name, nlen, m, e) != 0) { rc = 1; break; }
                     if (e->done) break;
                 }
                 idx++;
@@ -1329,13 +1591,12 @@ static int query_index(const char *index_path, const Matcher *m, Emit *e) {
     }
 
     if (rc == 0) {
-        if (e->count_only) printf("%" PRIu64 "\n", e->count);
+        if (e->count_only) fprintf(out, "%" PRIu64 "\n", e->count);
         if (e->json && !e->count_only) {
-            if (!e->first) putchar('\n');
-            puts("]");
+            if (!e->first) fputc('\n', out);
+            fputs("]\n", out);
         }
     }
-    index_close(&ix);
     return rc;
 }
 
@@ -1825,11 +2086,12 @@ static int direct_walk(const char *root, const Matcher *m, Emit *e) {
         free(root_copy); free(stack); chain_arena_free(&chains);
         return 1;
     }
+    FILE *out = emit_out(e);
     int rc = 0;
     e->first = 1;
     e->count = 0;
     e->done = 0;
-    if (e->json && !e->count_only) putchar('[');
+    if (e->json && !e->count_only) fputc('[', out);
     time_t now = time(NULL);
 
     while (nstack > 0 && rc == 0 && !e->done) {
@@ -1993,10 +2255,10 @@ static int direct_walk(const char *root, const Matcher *m, Emit *e) {
     chain_arena_free(&chains);
     if (rc == 0) {
         if (e->json && !e->count_only) {
-            if (!e->first) putchar('\n');
-            puts("]");
+            if (!e->first) fputc('\n', out);
+            fputs("]\n", out);
         }
-        if (e->count_only) printf("%" PRIu64 "\n", e->count);
+        if (e->count_only) fprintf(out, "%" PRIu64 "\n", e->count);
     }
     return rc;
 }
@@ -3696,13 +3958,14 @@ static int parse_type_arg(const char *v, uint16_t *mask) {
 
 static void usage(FILE *out) {
     fprintf(out,
-        "atfind 0.7.1 — ATLAS constellation file index\n"
+        "atfind 0.8.0 — ATLAS constellation file index\n"
         "\n"
         "Usage:\n"
         "  atfind [OPTIONS] PATTERN\n"
         "  atfind --build [DIRECTORY]\n"
         "  atfind --refresh [DIRECTORY]\n"
         "  atfind --status [--json]\n"
+        "  atfind --session [--index FILE]\n"
         "\n"
         "Query options:\n"
         "  -i, --ignore-case     Case-insensitive match\n"
@@ -3728,9 +3991,13 @@ static void usage(FILE *out) {
         "      --hidden          Include dotfiles when --ignore is active\n"
         "  -L, --follow          Follow symlinked directories (loop-safe; direct walk\n"
         "                        unless the index was built with --follow)\n"
+        "      --in DIR          Scope the query to DIR and its subtree (falls back\n"
+        "                        to a direct walk when DIR is not indexed)\n"
         "      --no-index        Walk the directory tree directly\n"
         "      --index FILE      Use FILE instead of the default index\n"
         "      --root DIR        Root for direct walks / fallback\n"
+        "      --session         Persistent JSON-lines stdin/stdout session for the\n"
+        "                        future ATLAS file browser (same index, no daemon)\n"
         "      --profile NAME    Build profile: fast (raw), hybrid (zstd dirs+occ),\n"
         "                        compact (zstd all); default hybrid\n"
         "  -q, --quiet           Less output while building\n"
@@ -3755,21 +4022,21 @@ static void usage(FILE *out) {
         "case-insensitive unless the pattern contains uppercase).\n");
 }
 
-static void print_json_string(const char *s) {
-    putchar('"');
+static void print_json_string(FILE *out, const char *s) {
+    fputc('"', out);
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
         switch (*p) {
-            case '"': fputs("\\\"", stdout); break;
-            case '\\': fputs("\\\\", stdout); break;
-            case '\n': fputs("\\n", stdout); break;
-            case '\r': fputs("\\r", stdout); break;
-            case '\t': fputs("\\t", stdout); break;
+            case '"': fputs("\\\"", out); break;
+            case '\\': fputs("\\\\", out); break;
+            case '\n': fputs("\\n", out); break;
+            case '\r': fputs("\\r", out); break;
+            case '\t': fputs("\\t", out); break;
             default:
-                if (*p < 0x20) printf("\\u%04x", *p);
-                else putchar(*p);
+                if (*p < 0x20) fprintf(out, "\\u%04x", *p);
+                else fputc(*p, out);
         }
     }
-    putchar('"');
+    fputc('"', out);
 }
 
 static int status_cmd(const char *index_path, int json) {
@@ -3777,7 +4044,7 @@ static int status_cmd(const char *index_path, int json) {
     if (!index_open(index_path, &ix)) {
         if (json) {
             printf("{\"node\":\"atfind\",\"index\":");
-            print_json_string(index_path);
+            print_json_string(stdout, index_path);
             printf(",\"present\":false}\n");
         } else {
             printf("atfind: no valid index at %s\n", index_path);
@@ -3786,14 +4053,14 @@ static int status_cmd(const char *index_path, int json) {
     }
     if (json) {
         printf("{\"node\":\"atfind\",\"format\":%u,\"profile\":\"%s\",\"compressed\":%s,\"present\":true,\"index\":", AF_VERSION, profile_name(ix.flags), (ix.flags & AF_F_ZSTD_ALL) ? "true" : "false");
-        print_json_string(index_path);
+        print_json_string(stdout, index_path);
         printf(",\"entries\":%" PRIu64 ",\"dirs\":%" PRIu64 ",\"names\":%" PRIu64
                ",\"blocks\":%" PRIu64 ",\"bytes\":%zu,\"generation\":%" PRIu64 ",\"root\":",
                ix.h->entry_count, ix.h->dir_count, ix.h->name_count, ix.h->block_count,
                ix.size, ix.h->generation);
         char *root = strndup(ix.root, ix.h->root_len);
-        if (root) { print_json_string(root); free(root); }
-        else print_json_string("");
+        if (root) { print_json_string(stdout, root); free(root); }
+        else print_json_string(stdout, "");
         printf("}\n");
     } else {
         char *root = strndup(ix.root, ix.h->root_len);
@@ -3808,8 +4075,933 @@ static int status_cmd(const char *index_path, int json) {
     return 0;
 }
 
+/* ---------- future file-browser interface: --session (JSON lines) ---------- */
+
+#define AF_SESSION_LIST_MAX 100000u
+#define AF_SESSION_ADJ_MAX_ENTRIES (4u * 1024u * 1024u)
+#define AF_SESSION_ADJ_MAX_DIRS (1u * 1024u * 1024u)
+#define AF_SESSION_LINE_MAX 65536u
+
+static char dtype_letter(unsigned char dt) {
+    switch (dt) {
+        case DT_REG: return 'f';
+        case DT_DIR: return 'd';
+        case DT_LNK: return 'l';
+        case DT_FIFO: return 'p';
+        case DT_SOCK: return 's';
+        case DT_CHR: return 'c';
+        case DT_BLK: return 'b';
+        default: return '?';
+    }
+}
+
+typedef struct {
+    uint32_t *off;    /* dir_count + 1 */
+    uint32_t *nid;    /* entry_count: name ids grouped by parent dir */
+    uint8_t *type;    /* entry_count: d_type values */
+    int state;        /* 0 unbuilt, 1 ready, 2 unavailable */
+} EntryAdj;
+
+static void entry_adj_free(EntryAdj *a) {
+    if (!a) return;
+    free(a->off);
+    free(a->nid);
+    free(a->type);
+    memset(a, 0, sizeof *a);
+}
+
+/* Build a per-directory adjacency of all entries from the occurrence table.
+ * Entries in each directory stay in ascending name-id (bytewise sorted) order. */
+static int entry_adj_build(AfIndex *ix, EntryAdj *a) {
+    if (a->state == 1) return 1;
+    if (a->state == 2) return 0;
+    memset(a, 0, sizeof *a);
+    a->state = 2;
+    const AfHeader *h = ix->h;
+    if (h->entry_count > AF_SESSION_ADJ_MAX_ENTRIES ||
+        h->dir_count > AF_SESSION_ADJ_MAX_DIRS) return 0;
+    uint32_t nd = (uint32_t)h->dir_count;
+    uint32_t ne = (uint32_t)h->entry_count;
+    if (!nd || !ne) return 0;
+    if (!index_ensure_offsets(ix) || !index_ensure_occ(ix)) return 0;
+    uint32_t *off = calloc((size_t)nd + 1, sizeof *off);
+    if (!off) return 0;
+    for (uint32_t nid = 0; nid < h->name_count; nid++) {
+        uint32_t s0 = ix->name_offsets[nid];
+        uint32_t e0 = ix->name_offsets[nid + 1];
+        if (s0 > e0 || e0 > ne) { free(off); return 0; }
+        for (uint32_t k = s0; k < e0; k++) {
+            uint32_t did = ix->occ[k] >> 4;
+            if (did >= nd) { free(off); return 0; }
+            off[did + 1]++;
+        }
+    }
+    for (uint32_t i = 0; i < nd; i++) {
+        if (off[i + 1] > UINT32_MAX - off[i]) { free(off); return 0; }
+        off[i + 1] += off[i];
+    }
+    if (off[nd] != ne) { free(off); return 0; }
+    uint32_t *nids = malloc((size_t)ne * sizeof *nids);
+    uint8_t *types = malloc((size_t)ne);
+    uint32_t *cur = malloc((size_t)nd * sizeof *cur);
+    if (!nids || !types || !cur) { free(off); free(nids); free(types); free(cur); return 0; }
+    memcpy(cur, off, (size_t)nd * sizeof *cur);
+    for (uint32_t nid = 0; nid < h->name_count; nid++) {
+        uint32_t s0 = ix->name_offsets[nid];
+        uint32_t e0 = ix->name_offsets[nid + 1];
+        for (uint32_t k = s0; k < e0; k++) {
+            uint32_t packed = ix->occ[k];
+            uint32_t did = packed >> 4;
+            uint32_t pos = cur[did]++;
+            nids[pos] = nid;
+            types[pos] = (uint8_t)(packed & 0x0Fu);
+        }
+    }
+    free(cur);
+    a->off = off;
+    a->nid = nids;
+    a->type = types;
+    a->state = 1;
+    return 1;
+}
+
+typedef struct {
+    char *index_path;
+    const char *root_opt;
+    int no_index;
+    AfIndex ix;
+    int have_index;
+    char *ix_root;
+    DirAdj dir_adj;
+    int dir_adj_ready;
+    EntryAdj entries;
+} Session;
+
+typedef struct {
+    char *key;
+    int type;      /* 's' string, 'i' integer, 'b' bool, 'a' string array */
+    char *s;
+    int64_t i;
+    int b;
+    char **arr;
+    size_t narr;
+} JField;
+
+typedef struct {
+    JField *f;
+    size_t n, cap;
+} JObj;
+
+static void jobj_free(JObj *o) {
+    if (!o) return;
+    for (size_t i = 0; i < o->n; i++) {
+        free(o->f[i].key);
+        free(o->f[i].s);
+        for (size_t j = 0; j < o->f[i].narr; j++) free(o->f[i].arr[j]);
+        free(o->f[i].arr);
+    }
+    free(o->f);
+    memset(o, 0, sizeof *o);
+}
+
+static void jp_ws(const char **pp) {
+    const char *p = *pp;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    *pp = p;
+}
+
+static int jp_hex4(const char **pp, uint32_t *out) {
+    const char *p = *pp;
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned char c = (unsigned char)p[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+        else return 0;
+        v = (v << 4) | d;
+    }
+    *pp = p + 4;
+    *out = v;
+    return 1;
+}
+
+static int jp_string(const char **pp, char **out) {
+    const char *p = *pp;
+    if (*p != '"') return 0;
+    p++;
+    size_t cap = strlen(p) + 1;
+    if (cap < 32) cap = 32;
+    char *buf = malloc(cap);
+    if (!buf) return 0;
+    size_t len = 0;
+    int ok = 0;
+    for (;;) {
+        unsigned char c = (unsigned char)*p;
+        if (c == 0) goto fail;
+        if (c == '"') { p++; break; }
+        if (c < 0x20) goto fail;
+        if (len + 5 >= cap) {
+            if (cap > SIZE_MAX / 2) goto fail;
+            size_t ncap = cap * 2;
+            char *nb = realloc(buf, ncap);
+            if (!nb) goto fail;
+            buf = nb;
+            cap = ncap;
+        }
+        if (c != '\\') { buf[len++] = (char)c; p++; continue; }
+        p++;
+        c = (unsigned char)*p;
+        if (c == 0) goto fail;
+        switch (c) {
+            case '"': buf[len++] = '"'; p++; break;
+            case '\\': buf[len++] = '\\'; p++; break;
+            case '/': buf[len++] = '/'; p++; break;
+            case 'b': buf[len++] = '\b'; p++; break;
+            case 'f': buf[len++] = '\f'; p++; break;
+            case 'n': buf[len++] = '\n'; p++; break;
+            case 'r': buf[len++] = '\r'; p++; break;
+            case 't': buf[len++] = '\t'; p++; break;
+            case 'u': {
+                p++;
+                uint32_t cp = 0;
+                if (!jp_hex4(&p, &cp)) goto fail;
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    if (p[0] != '\\' || p[1] != 'u') goto fail;
+                    p += 2;
+                    uint32_t lo = 0;
+                    if (!jp_hex4(&p, &lo) || lo < 0xDC00 || lo > 0xDFFF) goto fail;
+                    cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                    goto fail;
+                }
+                if (cp < 0x80) {
+                    buf[len++] = (char)cp;
+                } else if (cp < 0x800) {
+                    buf[len++] = (char)(0xC0 | (cp >> 6));
+                    buf[len++] = (char)(0x80 | (cp & 0x3F));
+                } else if (cp < 0x10000) {
+                    buf[len++] = (char)(0xE0 | (cp >> 12));
+                    buf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                    buf[len++] = (char)(0x80 | (cp & 0x3F));
+                } else {
+                    buf[len++] = (char)(0xF0 | (cp >> 18));
+                    buf[len++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+                    buf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                    buf[len++] = (char)(0x80 | (cp & 0x3F));
+                }
+                break;
+            }
+            default: goto fail;
+        }
+    }
+    buf[len] = 0;
+    *out = buf;
+    *pp = p;
+    ok = 1;
+    return ok;
+fail:
+    free(buf);
+    return 0;
+}
+
+static int jp_value(const char **pp, JField *f) {
+    jp_ws(pp);
+    const char *p = *pp;
+    if (*p == '"') {
+        f->type = 's';
+        if (!jp_string(pp, &f->s)) return 0;
+        return 1;
+    }
+    if (*p == '[') {
+        f->type = 'a';
+        p++;
+        for (;;) {
+            jp_ws(&p);
+            if (*p == ']') { p++; break; }
+            if (!*p) return 0;
+            char *item = NULL;
+            if (!jp_string(&p, &item)) return 0;
+            if (f->narr >= 128) { free(item); return 0; }
+            char **na = realloc(f->arr, (f->narr + 1) * sizeof *na);
+            if (!na) { free(item); return 0; }
+            f->arr = na;
+            f->arr[f->narr++] = item;
+            jp_ws(&p);
+            if (*p == ',') { p++; continue; }
+            if (*p == ']') { p++; break; }
+            return 0;
+        }
+        *pp = p;
+        return 1;
+    }
+    if (*p == 't' && !strncmp(p, "true", 4)) {
+        f->type = 'b'; f->b = 1; *pp = p + 4; return 1;
+    }
+    if (*p == 'f' && !strncmp(p, "false", 5)) {
+        f->type = 'b'; f->b = 0; *pp = p + 5; return 1;
+    }
+    if (*p == 'n' && !strncmp(p, "null", 4)) {
+        f->type = 'n'; *pp = p + 4; return 1;
+    }
+    if (*p == '-' || (*p >= '0' && *p <= '9')) {
+        errno = 0;
+        char *end = NULL;
+        long long v = strtoll(p, &end, 10);
+        if (errno != 0 || end == p) return 0;
+        if (*end == '.' || *end == 'e' || *end == 'E') return 0;
+        f->type = 'i';
+        f->i = (int64_t)v;
+        *pp = end;
+        return 1;
+    }
+    return 0;
+}
+
+static void jfield_free(JField *f) {
+    free(f->key);
+    free(f->s);
+    for (size_t j = 0; j < f->narr; j++) free(f->arr[j]);
+    free(f->arr);
+    memset(f, 0, sizeof *f);
+}
+
+static int jobj_parse(const char *line, JObj *o) {
+    memset(o, 0, sizeof *o);
+    const char *p = line;
+    jp_ws(&p);
+    if (*p != '{') return 0;
+    p++;
+    jp_ws(&p);
+    if (*p == '}') {
+        p++;
+        jp_ws(&p);
+        return *p == 0;
+    }
+    for (;;) {
+        JField f;
+        memset(&f, 0, sizeof f);
+        jp_ws(&p);
+        if (*p != '"' || !jp_string(&p, &f.key)) { jfield_free(&f); goto fail; }
+        jp_ws(&p);
+        if (*p != ':') { jfield_free(&f); goto fail; }
+        p++;
+        jp_ws(&p);
+        if (!jp_value(&p, &f)) { jfield_free(&f); goto fail; }
+        if (o->n == o->cap) {
+            size_t ncap = o->cap ? o->cap * 2 : 8;
+            if (ncap > 256) { jfield_free(&f); goto fail; }
+            JField *nf = realloc(o->f, ncap * sizeof *nf);
+            if (!nf) { jfield_free(&f); goto fail; }
+            o->f = nf;
+            o->cap = ncap;
+        }
+        o->f[o->n++] = f;
+        jp_ws(&p);
+        if (*p == ',') { p++; continue; }
+        if (*p == '}') { p++; break; }
+        goto fail;
+    }
+    jp_ws(&p);
+    if (*p != 0) goto fail;
+    return 1;
+fail:
+    jobj_free(o);
+    return 0;
+}
+
+static JField *jget(JObj *o, const char *key) {
+    for (size_t i = 0; i < o->n; i++)
+        if (!strcmp(o->f[i].key, key)) return &o->f[i];
+    return NULL;
+}
+
+/* 1 = present and valid, 0 = absent, -1 = wrong type */
+static int jf_str(JObj *o, const char *key, const char **out) {
+    JField *f = jget(o, key);
+    if (!f) return 0;
+    if (f->type != 's') return -1;
+    *out = f->s;
+    return 1;
+}
+
+static int jf_int(JObj *o, const char *key, int64_t *out) {
+    JField *f = jget(o, key);
+    if (!f) return 0;
+    if (f->type != 'i') return -1;
+    *out = f->i;
+    return 1;
+}
+
+static int jf_bool(JObj *o, const char *key, int *out) {
+    JField *f = jget(o, key);
+    if (!f) return 0;
+    if (f->type != 'b') return -1;
+    *out = f->b;
+    return 1;
+}
+
+static void session_reply_error(const char *msg) {
+    fputs("{\"ok\":false,\"error\":", stdout);
+    print_json_string(stdout, msg);
+    fputs("}\n", stdout);
+    fflush(stdout);
+}
+
+static void session_unload(Session *s) {
+    if (s->have_index) index_close(&s->ix);
+    s->have_index = 0;
+    dir_adj_free(&s->dir_adj);
+    s->dir_adj_ready = 0;
+    entry_adj_free(&s->entries);
+    free(s->ix_root);
+    s->ix_root = NULL;
+}
+
+static void session_load(Session *s) {
+    session_unload(s);
+    if (s->no_index) return;
+    if (index_open(s->index_path, &s->ix)) {
+        s->ix_root = strndup(s->ix.root, s->ix.h->root_len);
+        if (!s->ix_root) { index_close(&s->ix); return; }
+        s->have_index = 1;
+    }
+}
+
+static int session_ensure_dir_adj(Session *s) {
+    if (!s->have_index) return 0;
+    if (s->dir_adj_ready) return 1;
+    if (!dir_adj_build(&s->ix, &s->dir_adj)) return 0;
+    s->dir_adj_ready = 1;
+    return 1;
+}
+
+typedef struct {
+    char *name;
+    char *path;
+    char type;
+} ListEnt;
+
+static void list_ents_free(ListEnt *ents, size_t n) {
+    if (!ents) return;
+    for (size_t i = 0; i < n; i++) { free(ents[i].name); free(ents[i].path); }
+    free(ents);
+}
+
+static const char *session_walk_root(Session *s) {
+    if (s->root_opt) return s->root_opt;
+    if (s->have_index && s->ix_root) return s->ix_root;
+    const char *home = getenv("HOME");
+    return home ? home : ".";
+}
+
+static int list_ent_cmp(const void *a, const void *b) {
+    const ListEnt *ea = a, *eb = b;
+    return strcmp(ea->name, eb->name);
+}
+
+static int fs_list_dir(const char *dir, uint64_t limit, char **canon_out,
+                       ListEnt **ents_out, size_t *n_out, int *trunc_out) {
+    *canon_out = NULL; *ents_out = NULL; *n_out = 0; *trunc_out = 0;
+    char *canon = realpath(dir, NULL);
+    if (!canon) return 0;
+    if (strlen(canon) > AF_MAX_PATH) { free(canon); return 0; }
+    int fd = open(canon, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) { free(canon); return 0; }
+    size_t cap = 64, n = 0;
+    ListEnt *ents = malloc(cap * sizeof *ents);
+    if (!ents) { close(fd); free(canon); return 0; }
+    uint64_t hard = AF_SESSION_LIST_MAX;
+    uint64_t keep = limit > 0 && limit < hard ? limit : hard;
+    char *buf = malloc(65536);
+    if (!buf) { close(fd); free(canon); free(ents); return 0; }
+    int more = 0;
+    for (;;) {
+        long r = syscall(SYS_getdents64, fd, buf, 65536);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        long pos = 0;
+        while (pos < r) {
+            if ((size_t)(r - pos) < offsetof(struct af_dirent64, d_name)) break;
+            struct af_dirent64 *de = (struct af_dirent64 *)(buf + pos);
+            if (de->d_reclen < offsetof(struct af_dirent64, d_name) + 1 ||
+                de->d_reclen > (unsigned long)(r - pos)) break;
+            size_t maxn = de->d_reclen - offsetof(struct af_dirent64, d_name);
+            size_t nlen = strnlen(de->d_name, maxn);
+            if (nlen < maxn && nlen > 0 && !(nlen == 1 && de->d_name[0] == '.') &&
+                !(nlen == 2 && de->d_name[0] == '.' && de->d_name[1] == '.')) {
+                if (n >= keep) { more = 1; break; }
+                unsigned char dt = de->d_type;
+                if (dt == DT_UNKNOWN) {
+                    struct stat st;
+                    if (fstatat(fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0)
+                        dt = dtype_from_mode(st.st_mode);
+                }
+                char *path = NULL;
+                if (join_path(canon, de->d_name, &path) && strlen(path) <= AF_MAX_PATH) {
+                    char *nm = malloc(nlen + 1);
+                    if (!nm) { free(path); break; }
+                    memcpy(nm, de->d_name, nlen);
+                    nm[nlen] = 0;
+                    if (n == cap) {
+                        size_t ncap = cap * 2;
+                        ListEnt *ne = realloc(ents, ncap * sizeof *ne);
+                        if (!ne) { free(nm); free(path); break; }
+                        ents = ne; cap = ncap;
+                    }
+                    ents[n].name = nm;
+                    ents[n].path = path;
+                    ents[n].type = dtype_letter(dt);
+                    n++;
+                }
+            }
+            pos += de->d_reclen;
+        }
+        if (more) break;
+    }
+    free(buf);
+    close(fd);
+    /* Sort bytewise by name. */
+    qsort(ents, n, sizeof *ents, list_ent_cmp);
+    int truncated = more;
+    if (limit > 0 && n > limit) {
+        for (size_t i = (size_t)limit; i < n; i++) {
+            free(ents[i].name); free(ents[i].path);
+        }
+        n = (size_t)limit;
+        truncated = 1;
+    } else if (n > AF_SESSION_LIST_MAX) {
+        for (size_t i = AF_SESSION_LIST_MAX; i < n; i++) {
+            free(ents[i].name); free(ents[i].path);
+        }
+        n = AF_SESSION_LIST_MAX;
+        truncated = 1;
+    }
+    *canon_out = canon;
+    *ents_out = ents;
+    *n_out = n;
+    *trunc_out = truncated;
+    return 1;
+}
+
+static int session_cmd_list(Session *s, JObj *o) {
+    const char *dir = NULL;
+    int64_t limit = 0;
+    int r = jf_str(o, "dir", &dir);
+    if (r < 0) { session_reply_error("field 'dir' must be a string"); return 1; }
+    r = jf_int(o, "limit", &limit);
+    if (r < 0 || limit < 0) { session_reply_error("field 'limit' must be a non-negative integer"); return 1; }
+    const char *want = dir ? dir : session_walk_root(s);
+
+    char *canon = NULL;
+    ListEnt *ents = NULL;
+    size_t n = 0;
+    int truncated = 0;
+    const char *source = "filesystem";
+    int listed = 0;
+
+    if (s->have_index && session_ensure_dir_adj(s) && entry_adj_build(&s->ix, &s->entries)) {
+        uint32_t did = 0;
+        int rr = index_resolve_dir(&s->ix, &s->dir_adj, want, &did);
+        if (rr == 1) {
+            uint32_t nd = (uint32_t)s->ix.h->dir_count;
+            uint32_t ne = (uint32_t)s->ix.h->entry_count;
+            if (did < nd && s->entries.off[did] <= s->entries.off[did + 1] &&
+                s->entries.off[did + 1] <= ne) {
+                uint32_t begin = s->entries.off[did], end = s->entries.off[did + 1];
+                uint64_t count = (uint64_t)(end - begin);
+                uint64_t keep = (limit > 0 && (uint64_t)limit < AF_SESSION_LIST_MAX)
+                                ? (uint64_t)limit : AF_SESSION_LIST_MAX;
+                if (keep > count) keep = count;
+                ents = malloc((keep ? keep : 1) * sizeof *ents);
+                if (!ents) { session_reply_error("out of memory"); return 1; }
+                char *pbuf = NULL;
+                size_t pcap = 0;
+                int ok = 1;
+                for (uint64_t i = 0; i < keep; i++) {
+                    uint32_t k = begin + (uint32_t)i;
+                    uint32_t nid = s->entries.nid[k];
+                    if (nid >= s->ix.h->name_count) { ok = 0; break; }
+                    char nb[AF_MAX_NAME + 1];
+                    size_t nl = 0;
+                    if (!index_get_name(&s->ix, nid, nb, &nl)) { ok = 0; break; }
+                    int plen = build_path_buf(&s->ix, did, nb, nl, &pbuf, &pcap);
+                    if (plen < 0) { ok = 0; break; }
+                    char *nm = malloc(nl + 1);
+                    char *pp = strdup(pbuf);
+                    if (!nm || !pp) { free(nm); free(pp); ok = 0; break; }
+                    memcpy(nm, nb, nl + 1);
+                    ents[i].name = nm;
+                    ents[i].path = pp;
+                    ents[i].type = dtype_letter(s->entries.type[k]);
+                    n++;
+                }
+                free(pbuf);
+                if (!ok) {
+                    list_ents_free(ents, n);
+                    ents = NULL;
+                    session_reply_error("corrupt index entry data");
+                    return 1;
+                }
+                {
+                    int cached = 0;
+                    char *ipath = dir_path_get(&s->ix, did, &cached);
+                    if (ipath) {
+                        canon = strdup(ipath);
+                        if (!cached) free(ipath);
+                    }
+                }
+                if (!canon) canon = realpath(want, NULL);
+                if (!canon) canon = strdup(want);
+                if (!canon) { list_ents_free(ents, n); session_reply_error("out of memory"); return 1; }
+                truncated = count > keep;
+                source = "index";
+                listed = 1;
+            }
+        }
+    }
+    if (!listed) {
+        if (!fs_list_dir(want, limit > 0 ? (uint64_t)limit : 0, &canon, &ents, &n, &truncated)) {
+            session_reply_error("cannot list directory");
+            return 1;
+        }
+        source = "filesystem";
+    }
+
+    fputs("{\"ok\":true,\"dir\":", stdout);
+    print_json_string(stdout, canon ? canon : want);
+    fputs(",\"source\":\"", stdout);
+    fputs(source, stdout);
+    fprintf(stdout, "\",\"count\":%zu,\"truncated\":%s,\"entries\":[",
+            n, truncated ? "true" : "false");
+    for (size_t i = 0; i < n; i++) {
+        if (i) fputc(',', stdout);
+        fputs("{\"name\":", stdout);
+        print_json_string(stdout, ents[i].name);
+        fputs(",\"path\":", stdout);
+        print_json_string(stdout, ents[i].path);
+        fputs(",\"type\":\"", stdout);
+        fputc(ents[i].type, stdout);
+        fputs("\"}", stdout);
+    }
+    fputs("]}\n", stdout);
+    fflush(stdout);
+    free(canon);
+    list_ents_free(ents, n);
+    return 1;
+}
+
+static int session_cmd_search(Session *s, JObj *o) {
+    const char *pattern = NULL, *in_dir = NULL, *type_str = NULL;
+    const char *size_str = NULL, *mtime_str = NULL, *perm_str = NULL;
+    int64_t limit = 0, maxdepth = 0;
+    int exact = 0, regex = 0, path = 0, icase = -1;
+    int hidden = 0, ignore = 0, no_ignore = 0, follow = 0;
+    int r;
+    if ((r = jf_str(o, "pattern", &pattern)) <= 0) {
+        session_reply_error(r == 0 ? "missing 'pattern'" : "field 'pattern' must be a string");
+        return 1;
+    }
+    if (!pattern[0]) { session_reply_error("empty 'pattern'"); return 1; }
+    if (strlen(pattern) > 4096) { session_reply_error("'pattern' too long"); return 1; }
+    if ((r = jf_str(o, "in", &in_dir)) < 0) { session_reply_error("field 'in' must be a string"); return 1; }
+    if ((r = jf_str(o, "type", &type_str)) < 0) { session_reply_error("field 'type' must be a string"); return 1; }
+    if ((r = jf_str(o, "size", &size_str)) < 0) { session_reply_error("field 'size' must be a string"); return 1; }
+    if ((r = jf_str(o, "mtime", &mtime_str)) < 0) { session_reply_error("field 'mtime' must be a string"); return 1; }
+    if ((r = jf_str(o, "perm", &perm_str)) < 0) { session_reply_error("field 'perm' must be a string"); return 1; }
+    if ((r = jf_int(o, "limit", &limit)) < 0 || limit < 0) {
+        session_reply_error("field 'limit' must be a non-negative integer"); return 1;
+    }
+    if ((r = jf_int(o, "maxdepth", &maxdepth)) < 0 || maxdepth < 0 || maxdepth > UINT32_MAX) {
+        session_reply_error("field 'maxdepth' must be a non-negative 32-bit integer"); return 1;
+    }
+    int has_maxdepth_req = (r == 1);
+    if ((r = jf_bool(o, "exact", &exact)) < 0) { session_reply_error("field 'exact' must be a boolean"); return 1; }
+    if ((r = jf_bool(o, "regex", &regex)) < 0) { session_reply_error("field 'regex' must be a boolean"); return 1; }
+    if ((r = jf_bool(o, "path", &path)) < 0) { session_reply_error("field 'path' must be a boolean"); return 1; }
+    if ((r = jf_bool(o, "ignore_case", &icase)) < 0) { session_reply_error("field 'ignore_case' must be a boolean"); return 1; }
+    if ((r = jf_bool(o, "hidden", &hidden)) < 0) { session_reply_error("field 'hidden' must be a boolean"); return 1; }
+    if ((r = jf_bool(o, "ignore", &ignore)) < 0) { session_reply_error("field 'ignore' must be a boolean"); return 1; }
+    if ((r = jf_bool(o, "no_ignore", &no_ignore)) < 0) { session_reply_error("field 'no_ignore' must be a boolean"); return 1; }
+    if ((r = jf_bool(o, "follow", &follow)) < 0) { session_reply_error("field 'follow' must be a boolean"); return 1; }
+    if (regex && exact) { session_reply_error("'exact' and 'regex' are incompatible"); return 1; }
+    if (path && exact) { session_reply_error("'exact' and 'path' are incompatible"); return 1; }
+    if (in_dir) {
+        struct stat st;
+        if (!in_dir[0] || stat(in_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            session_reply_error("'in' is not a directory");
+            return 1;
+        }
+    }
+
+    uint16_t type_mask = 0xFFFFu;
+    if (type_str && !parse_type_arg(type_str, &type_mask)) {
+        session_reply_error("invalid 'type'");
+        return 1;
+    }
+    int has_size = 0, size_op = 0, has_mtime = 0, mtime_op = 0, has_perm = 0, perm_op = 0;
+    uint64_t size_val = 0;
+    int64_t mtime_age = 0;
+    uint32_t perm_mode = 0;
+    if (size_str && !parse_size_filter(size_str, &size_op, &size_val)) {
+        session_reply_error("invalid 'size'"); return 1;
+    }
+    if (size_str) has_size = 1;
+    if (mtime_str && !parse_mtime_filter(mtime_str, &mtime_op, &mtime_age)) {
+        session_reply_error("invalid 'mtime'"); return 1;
+    }
+    if (mtime_str) has_mtime = 1;
+    if (perm_str && !parse_perm_filter(perm_str, &perm_op, &perm_mode)) {
+        session_reply_error("invalid 'perm'"); return 1;
+    }
+    if (perm_str) has_perm = 1;
+    JField *excl = jget(o, "exclude");
+    if (excl && excl->type != 'a') { session_reply_error("field 'exclude' must be an array of strings"); return 1; }
+    if (excl && excl->narr > 64) { session_reply_error("too many 'exclude' patterns (max 64)"); return 1; }
+    for (size_t i = 0; excl && i < excl->narr; i++) {
+        if (!excl->arr[i][0]) { session_reply_error("empty exclude pattern"); return 1; }
+    }
+
+    if (icase < 0) {
+        if (exact) icase = 0;
+        else {
+            icase = 1;
+            for (const unsigned char *q = (const unsigned char *)pattern; *q; q++) {
+                if (regex && *q == '\\' && q[1]) { q++; continue; }
+                if (*q >= 'A' && *q <= 'Z') { icase = 0; break; }
+            }
+        }
+    }
+    Matcher m;
+    if (!matcher_init(&m, pattern, icase, exact, regex, path)) {
+        session_reply_error("invalid regex");
+        return 1;
+    }
+    for (size_t i = 0; excl && i < excl->narr; i++) {
+        if (!matcher_add_exclude(&m, excl->arr[i])) {
+            matcher_free(&m);
+            session_reply_error("invalid exclude pattern");
+            return 1;
+        }
+    }
+    m.type_mask = type_mask;
+    if (has_maxdepth_req) { m.has_maxdepth = 1; m.maxdepth = (uint32_t)maxdepth; }
+    m.has_size = has_size; m.size_op = size_op; m.size_val = size_val;
+    m.has_mtime = has_mtime; m.mtime_op = mtime_op; m.mtime_age = mtime_age;
+    m.has_perm = has_perm; m.perm_op = perm_op; m.perm_mode = perm_mode;
+
+    /* Fresh traversal globals per request (one request at a time). */
+    g_ignore_files = ignore ? 1 : 0;
+    g_include_hidden = hidden ? 1 : 0;
+    g_follow_links = follow ? 1 : 0;
+    g_ignore_explicit = (ignore || no_ignore) ? 1 : 0;
+    if (no_ignore) g_ignore_files = 0;
+    g_follow_explicit = 0;
+
+    int meta_filters = matcher_has_meta(&m);
+    uint32_t idx_flags = s->have_index ? s->ix.flags : 0;
+    int idx_ignore = s->have_index && (idx_flags & AF_F_IGNORE);
+    int idx_follow = s->have_index && (idx_flags & AF_F_FOLLOW);
+    int force_walk = meta_filters || g_ignore_files ||
+                     (g_include_hidden && idx_ignore) ||
+                     (g_ignore_explicit && !g_ignore_files && idx_ignore) ||
+                     (g_follow_links && !idx_follow) ||
+                     !s->have_index || s->no_index;
+
+    char *scope = NULL; /* uint8_t mask, held in char* for cleanup simplicity */
+    uint32_t depth_base = 0;
+    if (!force_walk && in_dir) {
+        if (!session_ensure_dir_adj(s)) {
+            matcher_free(&m);
+            session_reply_error("corrupt index directory table");
+            return 1;
+        }
+        uint32_t did = 0;
+        int rr = index_resolve_dir(&s->ix, &s->dir_adj, in_dir, &did);
+        if (rr == 0) {
+            force_walk = 1;
+        } else if (rr < 0) {
+            matcher_free(&m);
+            session_reply_error("corrupt index directory table");
+            return 1;
+        } else if (did != s->ix.h->root_id) {
+            uint8_t *mark = NULL;
+            if (index_scope_mark(&s->ix, &s->dir_adj, did, &mark) != 0) {
+                matcher_free(&m);
+                session_reply_error("cannot scope index query");
+                return 1;
+            }
+            scope = (char *)mark;
+            if (m.has_maxdepth) {
+                if (!index_ensure_depths(&s->ix) || did >= s->ix.h->dir_count) {
+                    free(scope);
+                    matcher_free(&m);
+                    session_reply_error("corrupt index directory table");
+                    return 1;
+                }
+                depth_base = s->ix.dir_depths[did];
+            }
+        }
+    }
+
+    char *captured = NULL;
+    size_t captured_len = 0;
+    FILE *mem = open_memstream(&captured, &captured_len);
+    if (!mem) {
+        free(scope);
+        matcher_free(&m);
+        session_reply_error("out of memory");
+        return 1;
+    }
+    Emit e;
+    memset(&e, 0, sizeof e);
+    e.json = 1;
+    e.limit = (uint64_t)limit;
+    e.out = mem;
+    const char *source = "walk";
+    int rc = 0;
+    e.depth_base = depth_base;
+    if (!force_walk) {
+        e.dir_scope = (const uint8_t *)scope;
+        source = "index";
+        rc = query_open_index(&s->ix, &m, &e);
+    } else {
+        const char *root = in_dir ? in_dir : session_walk_root(s);
+        if (force_walk && s->have_index) {
+            if (idx_ignore && !g_ignore_explicit) g_ignore_files = 1;
+            if (idx_follow && !g_follow_explicit) g_follow_links = 1;
+        }
+        rc = direct_walk(root, &m, &e);
+        source = "walk";
+    }
+    uint64_t count = e.count;
+    fclose(mem);
+    free(scope);
+    matcher_free(&m);
+    if (rc != 0) {
+        free(captured);
+        session_reply_error(source[0] == 'i' ? "index query failed" : "directory walk failed");
+        return 1;
+    }
+    fputs("{\"ok\":true,\"count\":", stdout);
+    fprintf(stdout, "%" PRIu64, count);
+    fputs(",\"source\":\"", stdout);
+    fputs(source, stdout);
+    fputs("\",\"results\":", stdout);
+    if (captured) {
+        for (size_t i = 0; i < captured_len; i++) {
+            char c = captured[i];
+            fputc(c == '\n' ? ' ' : c, stdout);
+        }
+    } else {
+        fputs("[]", stdout);
+    }
+    fputs("}\n", stdout);
+    fflush(stdout);
+    free(captured);
+    return 1;
+}
+
+static int session_cmd_info(Session *s) {
+    fputs("{\"ok\":true,\"version\":\"0.8.0\",\"index\":", stdout);
+    print_json_string(stdout, s->index_path);
+    fprintf(stdout, ",\"present\":%s", s->have_index ? "true" : "false");
+    if (s->have_index) {
+        const AfHeader *h = s->ix.h;
+        fprintf(stdout, ",\"format\":%u,\"profile\":\"%s\",\"entries\":%" PRIu64
+                ",\"dirs\":%" PRIu64 ",\"names\":%" PRIu64 ",\"blocks\":%" PRIu64
+                ",\"bytes\":%zu,\"ignore\":%s,\"follow\":%s,\"root\":",
+                AF_VERSION, profile_name(s->ix.flags), h->entry_count, h->dir_count,
+                h->name_count, h->block_count, s->ix.size,
+                (s->ix.flags & AF_F_IGNORE) ? "true" : "false",
+                (s->ix.flags & AF_F_FOLLOW) ? "true" : "false");
+        print_json_string(stdout, s->ix_root ? s->ix_root : "");
+    }
+    fputs("}\n", stdout);
+    fflush(stdout);
+    return 1;
+}
+
+/* Returns 1 to continue, 0 to stop the session. */
+static int session_handle_line(Session *s, const char *line) {
+    JObj o;
+    if (!jobj_parse(line, &o)) {
+        session_reply_error("invalid request");
+        return 1;
+    }
+    const char *op = NULL;
+    JField *opf = jget(&o, "op");
+    if (!opf || opf->type != 's') {
+        jobj_free(&o);
+        session_reply_error("missing 'op'");
+        return 1;
+    }
+    op = opf->s;
+    if (!strcmp(op, "ping")) {
+        fputs("{\"ok\":true,\"pong\":true,\"version\":\"0.8.0\"}\n", stdout);
+        fflush(stdout);
+    } else if (!strcmp(op, "info")) {
+        session_cmd_info(s);
+    } else if (!strcmp(op, "reload")) {
+        session_load(s);
+        fputs("{\"ok\":true,\"present\":", stdout);
+        fputs(s->have_index ? "true" : "false", stdout);
+        fputs("}\n", stdout);
+        fflush(stdout);
+    } else if (!strcmp(op, "list")) {
+        session_cmd_list(s, &o);
+    } else if (!strcmp(op, "search")) {
+        session_cmd_search(s, &o);
+    } else if (!strcmp(op, "quit") || !strcmp(op, "exit")) {
+        fputs("{\"ok\":true,\"bye\":true}\n", stdout);
+        fflush(stdout);
+        jobj_free(&o);
+        return 0;
+    } else {
+        session_reply_error("unknown op");
+    }
+    jobj_free(&o);
+    return 1;
+}
+
+static int session_main(const char *index_path, const char *root_opt, int no_index) {
+    Session s;
+    memset(&s, 0, sizeof s);
+    s.index_path = strdup(index_path);
+    if (!s.index_path) { fprintf(stderr, "atfind: out of memory\n"); return 1; }
+    s.root_opt = root_opt;
+    s.no_index = no_index;
+    session_load(&s);
+
+    char buf[AF_SESSION_LINE_MAX + 1];
+    int rc = 0;
+    for (;;) {
+        if (!fgets(buf, sizeof buf, stdin)) break;
+        size_t len = strlen(buf);
+        if (len == sizeof buf - 1 && buf[len - 1] != '\n') {
+            int c;
+            while ((c = getchar()) != EOF && c != '\n') {}
+            session_reply_error("request too long");
+            if (c == EOF) break;
+            continue;
+        }
+        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = 0;
+        size_t start = 0;
+        while (buf[start] == ' ' || buf[start] == '\t') start++;
+        if (buf[start] == 0) continue;
+        if (!session_handle_line(&s, buf + start)) break;
+    }
+    session_unload(&s);
+    free(s.index_path);
+    return rc;
+}
+
 int main(int argc, char **argv) {
-    int mode_build = 0, mode_refresh = 0, mode_status = 0;
+    int mode_build = 0, mode_refresh = 0, mode_status = 0, mode_session = 0;
     int profile_explicit = 0;
     int icase = -1, exact = 0, count_only = 0, json = 0, no_index = 0, quiet = 0;
     int regex_mode = 0, path_mode = 0, null_out = 0;
@@ -3828,6 +5020,7 @@ int main(int argc, char **argv) {
     uint32_t perm_mode = 0;
     const char *index_path = NULL;
     const char *root_opt = NULL;
+    const char *in_dir = NULL;
     const char *pattern = NULL;
     const char *build_arg = NULL;
     const char *pos_args[2] = {NULL, NULL};
@@ -3845,6 +5038,13 @@ int main(int argc, char **argv) {
             if (i + 1 < argc && argv[i + 1][0] != '-') build_arg = argv[++i];
         } else if (!strcmp(a, "--status")) {
             mode_status = 1;
+        } else if (!strcmp(a, "--session")) {
+            mode_session = 1;
+        } else if (!strcmp(a, "--in") && i + 1 < argc) {
+            in_dir = argv[++i];
+        } else if (!strcmp(a, "--in")) {
+            fprintf(stderr, "atfind: --in needs a directory\n");
+            return 2;
         } else if (!strcmp(a, "--json")) {
             json = 1;
         } else if (!strcmp(a, "--count")) {
@@ -3976,7 +5176,7 @@ int main(int argc, char **argv) {
             usage(stdout);
             return 0;
         } else if (!strcmp(a, "--version") || !strcmp(a, "-v")) {
-            puts("atfind 0.7.1");
+            puts("atfind 0.8.0");
             return 0;
         } else if (!strcmp(a, "--")) {
             for (int j = i + 1; j < argc && npos < 2; j++) pos_args[npos++] = argv[j];
@@ -3990,6 +5190,29 @@ int main(int argc, char **argv) {
     }
     if (!index_path) index_path = default_index_path();
     if (quiet) af_verbose = 0;
+
+    if (mode_session) {
+        if (mode_build || mode_status) {
+            fprintf(stderr, "atfind: --session cannot be combined with --build/--refresh/--status\n");
+            return 2;
+        }
+        if (npos > 0) {
+            fprintf(stderr, "atfind: --session reads requests from stdin (unexpected '%s')\n", pos_args[0]);
+            return 2;
+        }
+        if (count_only || null_out) {
+            fprintf(stderr, "atfind: --session cannot be combined with --count/--null\n");
+            return 2;
+        }
+        return session_main(index_path, root_opt, no_index);
+    }
+    if (in_dir) {
+        struct stat ist;
+        if (!in_dir[0] || stat(in_dir, &ist) != 0 || !S_ISDIR(ist.st_mode)) {
+            fprintf(stderr, "atfind: --in '%s' is not a directory\n", in_dir);
+            return 1;
+        }
+    }
 
     if (mode_build) {
         const char *root = build_arg ? build_arg : (root_opt ? root_opt :
@@ -4068,55 +5291,105 @@ int main(int argc, char **argv) {
     e.limit = limit;
 
     int meta_filters = matcher_has_meta(&m);
+    AfIndex qix;
+    int have_ix = 0;
     uint32_t idx_flags = 0;
-    int have_idx_flags = 0;
-    if (!no_index) {
-        AfIndex tix;
-        if (index_open(index_path, &tix)) {
-            idx_flags = tix.flags;
-            have_idx_flags = 1;
-            index_close(&tix);
-        }
+    if (!no_index && index_open(index_path, &qix)) {
+        have_ix = 1;
+        idx_flags = qix.flags;
     }
-    int idx_ignore = have_idx_flags && (idx_flags & AF_F_IGNORE);
-    int idx_follow = have_idx_flags && (idx_flags & AF_F_FOLLOW);
+    int idx_ignore = have_ix && (idx_flags & AF_F_IGNORE);
+    int idx_follow = have_ix && (idx_flags & AF_F_FOLLOW);
     int force_walk = meta_filters || g_ignore_files ||
                      (g_include_hidden && idx_ignore) ||
                      (g_ignore_explicit && !g_ignore_files && idx_ignore) ||
                      (g_follow_links && !idx_follow);
-    if (!no_index && !force_walk) {
-        int r = query_index(index_path, &m, &e);
-        if (r == 0 || r == 1) {
+    int in_not_indexed = 0;
+
+    if (have_ix && !force_walk) {
+        uint8_t *scope = NULL;
+        if (in_dir) {
+            DirAdj adj;
+            if (!dir_adj_build(&qix, &adj)) {
+                fprintf(stderr, "atfind: corrupt index directory table\n");
+                index_close(&qix);
+                free(e.pathbuf);
+                matcher_free(&m);
+                return 1;
+            }
+            uint32_t did = 0;
+            int rr = index_resolve_dir(&qix, &adj, in_dir, &did);
+            if (rr == 1) {
+                if (did != qix.h->root_id) {
+                    if (index_scope_mark(&qix, &adj, did, &scope) != 0) {
+                        dir_adj_free(&adj);
+                        fprintf(stderr, "atfind: cannot scope index query (out of memory)\n");
+                        index_close(&qix);
+                        free(e.pathbuf);
+                        matcher_free(&m);
+                        return 1;
+                    }
+                    if (m.has_maxdepth) {
+                        if (!index_ensure_depths(&qix) ||
+                            did >= qix.h->dir_count) {
+                            free(scope);
+                            dir_adj_free(&adj);
+                            fprintf(stderr, "atfind: corrupt index directory table\n");
+                            index_close(&qix);
+                            free(e.pathbuf);
+                            matcher_free(&m);
+                            return 1;
+                        }
+                        e.depth_base = qix.dir_depths[did];
+                    }
+                }
+            } else if (rr == 0) {
+                force_walk = 1;
+                in_not_indexed = 1;
+            } else {
+                dir_adj_free(&adj);
+                fprintf(stderr, "atfind: corrupt index directory table\n");
+                index_close(&qix);
+                free(e.pathbuf);
+                matcher_free(&m);
+                return 1;
+            }
+            dir_adj_free(&adj);
+        }
+        if (!force_walk) {
+            e.dir_scope = scope;
+            int r = query_open_index(&qix, &m, &e);
+            free(scope);
+            index_close(&qix);
             free(e.pathbuf);
             matcher_free(&m);
             return r;
         }
-        /* r == -1: no valid index -> fallback walk below */
+        free(scope);
     }
 
-    const char *root = root_opt;
-    if (!root) {
-        AfIndex ix;
-        if (index_open(index_path, &ix)) {
-            static char rootbuf[AF_MAX_PATH + 1];
-            size_t rl = ix.h->root_len;
-            if (rl <= AF_MAX_PATH) {
-                memcpy(rootbuf, ix.root, rl);
-                rootbuf[rl] = 0;
-                root = rootbuf;
-            }
-            index_close(&ix);
+    const char *root = in_dir ? in_dir : root_opt;
+    if (!root && have_ix) {
+        static char rootbuf[AF_MAX_PATH + 1];
+        size_t rl = qix.h->root_len;
+        if (rl <= AF_MAX_PATH) {
+            memcpy(rootbuf, qix.root, rl);
+            rootbuf[rl] = 0;
+            root = rootbuf;
         }
     }
+    if (have_ix) index_close(&qix);
     if (!root) root = getenv("HOME");
     if (!root) root = ".";
     /* When walking, carry over index build-time filters unless overridden on CLI. */
-    if (force_walk && !no_index) {
+    if (force_walk && have_ix) {
         if (idx_ignore && !g_ignore_explicit) g_ignore_files = 1;
         if (idx_follow && !g_follow_explicit) g_follow_links = 1;
     }
     if (!no_index && af_verbose) {
-        if (force_walk) {
+        if (in_not_indexed) {
+            fprintf(stderr, "atfind: '%s' is not covered by the index, walking it directly\n", root);
+        } else if (force_walk) {
             fprintf(stderr, "atfind: %s, walking %s directly\n",
                     meta_filters ? "metadata filters require filesystem metadata" :
                     (g_ignore_files || (g_ignore_explicit && idx_ignore)) ?
