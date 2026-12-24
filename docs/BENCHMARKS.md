@@ -209,3 +209,25 @@ evaluate every unique name or full path respectively.
 - Renamed project/command to `atfind`; legacy `$ATLAS_FIND_INDEX` is still read
   if `$ATFIND_INDEX` is unset. Default cache prefers
   `~/.cache-mango/atfind/index.bin` when `~/.cache-mango` exists.
+
+## v0.6.1 build-memory pass
+
+- Instrumented a 100,100-entry shared-name synthetic tree: occurrence scratch
+  capacity was 1,048,576 B at 8 B/entry (was 12 B/entry), the CSR occurrence
+  array was 400,400 B, sorted names 8,800 B, name map 8,192 B, name pool
+  23,800 B. Occurrence scratch is ~33% smaller and is now freed immediately
+  after CSR fill instead of at function exit.
+- Early release: the name map (after traversal), `order`/`remap` (after
+  remapping), occurrence scratch and cursor (after CSR fill), sorted names,
+  name pool and block scratch (after front-coded blocks are built), and block
+  offset/checksum arrays (after `block_meta` is assembled) are freed at their
+  last use, lowering the overlap during compression and file write.
+- Full `/usr` build (same v4 hybrid index, 3,758,669 B): peak RSS fell from
+  30,704-32,264 kB (0.6.0) to 16,744-17,000 kB (0.6.1) across repeated runs,
+  with byte-identical index output. The smaller occurrence scratch plus
+  releasing traversal/sort/block intermediates at last use nearly halve the
+  write-phase peak on this tree.
+- On the small shared-name synthetic tree, peak RSS stays ~14.9-15.0 MB
+  (allocator/page noise dominates at that size). On-disk index bytes are
+  byte-identical to 0.6.0 for the same input (format v4 unchanged).
+

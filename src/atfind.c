@@ -776,7 +776,7 @@ static int index_open(const char *path, AfIndex *ix) {
         ok = 0;
     }
     if (!in_bounds(h->name_data_off, h->name_data_size, sz)) ok = 0;
-    if (h->name_data_size == 0) ok = 0;
+    if (h->name_data_size == 0 || h->name_data_size > UINT32_MAX) ok = 0;
     if (ok) {
         if (af_checksum64((const uint8_t *)map + h->root_off, (size_t)h->root_len) != h->root_chk)
             ok = 0;
@@ -1341,6 +1341,7 @@ typedef struct {
 static int join_path(const char *a, const char *b, char **out) {
     size_t al = strlen(a), bl = strlen(b);
     int slash = !(al == 1 && a[0] == '/');
+    if (al > SIZE_MAX - bl - 2) return 0;
     size_t need = al + (slash ? 1 : 0) + bl + 1;
     char *p = malloc(need);
     if (!p) return 0;
@@ -1554,6 +1555,8 @@ static int zstd_compress_to(const void *src, size_t slen, ByteBuf *out) {
 }
 
 static int write_all(int fd, const void *buf, size_t n);
+static int open_tmp_file(const char *base, char **out_path);
+static void fsync_parent_dir(const char *path);
 
 static char *meta_path_for(const char *index_path) {
     size_t n = strlen(index_path);
@@ -1694,10 +1697,7 @@ static int meta_write(const char *index_path, const AfHeader *ih,
     if (stat(index_path, &ist) != 0) return 0;
     char *mp = meta_path_for(index_path);
     if (!mp) return 0;
-    size_t tlen = strlen(mp) + 64;
-    char *tmp = malloc(tlen);
-    if (!tmp) { free(mp); return 0; }
-    snprintf(tmp, tlen, "%s.tmp.%ld", mp, (long)getpid());
+    char *tmp = NULL;
     size_t rawlen = (size_t)ndirs * sizeof(AfDirMeta);
     AfMetaHeader mh;
     memset(&mh, 0, sizeof mh);
@@ -1727,7 +1727,7 @@ static int meta_write(const char *index_path, const AfHeader *ih,
 #endif
     if (!payload) { payload = (uint8_t *)metas; plen = rawlen; mh.flags = 0; }
     mh.payload_chk = af_checksum64(payload, plen);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int fd = open_tmp_file(mp, &tmp);
     int ok = 0;
     if (fd >= 0) {
         ok = write_all(fd, &mh, sizeof mh) && write_all(fd, payload, plen);
@@ -1735,14 +1735,7 @@ static int meta_write(const char *index_path, const AfHeader *ih,
         if (close(fd) != 0) ok = 0;
         if (ok && rename(tmp, mp) != 0) ok = 0;
         if (!ok) unlink(tmp);
-        if (ok) {
-            char *slash = strrchr(mp, '/');
-            if (slash) {
-                *slash = 0;
-                int dfd = open(mp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-                if (dfd >= 0) { fsync(dfd); close(dfd); }
-            }
-        }
+        if (ok) fsync_parent_dir(mp);
     }
     if (mh.flags & AF_META_F_ZSTD) free(payload);
     free(tmp);
@@ -1756,9 +1749,8 @@ typedef struct {
 } NameRef;
 
 typedef struct {
-    uint32_t dir_id;
+    uint32_t packed;   /* (dir_id << 4) | type; dir_id < 2^28 */
     uint32_t name_id;
-    uint8_t type;
 } BOcc;
 
 typedef struct {
@@ -1836,6 +1828,7 @@ static int find_or_add_name(BuildState *bs, const char *s, size_t len, uint32_t 
     if (!bb_append_name(&bs->name_pool, s, len, &off)) return 0;
     if (bs->nnames == bs->cap_names) {
         size_t ncap = bs->cap_names ? bs->cap_names * 2 : 1024;
+        if (ncap > SIZE_MAX / sizeof(NameRef)) return 0;
         NameRef *nn = xrealloc(bs->names, ncap * sizeof(*nn));
         if (!nn) return 0;
         bs->names = nn; bs->cap_names = ncap;
@@ -1852,11 +1845,18 @@ static uint32_t add_dir(BuildState *bs, uint32_t parent, uint32_t name_id) {
     if (bs->ndirs >= UINT32_MAX || bs->ndirs >= (1u << 28)) return AF_NONE;
     if (bs->ndirs == bs->cap_dirs) {
         size_t ncap = bs->cap_dirs ? bs->cap_dirs * 2 : 64;
-        AfDir2 *nd = xrealloc(bs->dirs, ncap * sizeof(*nd));
-        if (!nd) return AF_NONE;
+        if (ncap > SIZE_MAX / sizeof(AfDirMeta) || ncap > SIZE_MAX / sizeof(AfDir2))
+            return AF_NONE;
+        AfDir2 *nd = malloc(ncap * sizeof(*nd));
+        AfDirMeta *nm = malloc(ncap * sizeof(*nm));
+        if (!nd || !nm) { free(nd); free(nm); return AF_NONE; }
+        if (bs->ndirs) {
+            memcpy(nd, bs->dirs, bs->ndirs * sizeof(*nd));
+            memcpy(nm, bs->dirmeta, bs->ndirs * sizeof(*nm));
+        }
+        free(bs->dirs);
+        free(bs->dirmeta);
         bs->dirs = nd;
-        AfDirMeta *nm = xrealloc(bs->dirmeta, ncap * sizeof(*nm));
-        if (!nm) return AF_NONE;
         bs->dirmeta = nm;
         bs->cap_dirs = ncap;
     }
@@ -1869,17 +1869,17 @@ static uint32_t add_dir(BuildState *bs, uint32_t parent, uint32_t name_id) {
 }
 
 static int add_occ(BuildState *bs, uint32_t dir_id, uint32_t name_id, uint8_t type) {
-    if (bs->noccs >= UINT32_MAX) return 0;
+    if (bs->noccs >= UINT32_MAX || dir_id >= (1u << 28)) return 0;
     if (bs->noccs == bs->cap_occs) {
         size_t ncap = bs->cap_occs ? bs->cap_occs * 2 : 1024;
+        if (ncap > SIZE_MAX / sizeof(BOcc)) return 0;
         BOcc *no = xrealloc(bs->occs, ncap * sizeof(*no));
         if (!no) return 0;
         bs->occs = no; bs->cap_occs = ncap;
     }
     BOcc *o = &bs->occs[bs->noccs++];
-    o->dir_id = dir_id;
+    o->packed = (dir_id << 4) | (uint32_t)(type & 0x0Fu);
     o->name_id = name_id;
-    o->type = type;
     return 1;
 }
 
@@ -1933,6 +1933,7 @@ static int write_all(int fd, const void *buf, size_t n) {
             if (errno == EINTR) continue;
             return 0;
         }
+        if (w == 0) return 0;
         p += (size_t)w; n -= (size_t)w;
     }
     return 1;
@@ -1948,36 +1949,85 @@ static int write_zeros(int fd, size_t n) {
     return 1;
 }
 
+/* Best-effort durability: fsync the directory containing `path` after a rename. */
+static void fsync_parent_dir(const char *path) {
+    char *copy = strdup(path);
+    if (!copy) return;
+    char *slash = strrchr(copy, '/');
+    const char *dir;
+    if (!slash) dir = ".";
+    else if (slash == copy) { slash[1] = 0; dir = copy; }
+    else { *slash = 0; dir = copy; }
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) { fsync(dfd); close(dfd); }
+    free(copy);
+}
+
+/* Create a new, uniquely named temp file next to `base` without following
+ * symlinks or clobbering an existing file. Returns fd and sets *out_path. */
+static int open_tmp_file(const char *base, char **out_path) {
+    size_t tlen = strlen(base) + 96;
+    char *path = malloc(tlen);
+    if (!path) return -1;
+    for (unsigned attempt = 0; attempt < 16; attempt++) {
+        struct timespec ts;
+        if (clock_gettime(CLOCK_REALTIME, &ts) != 0) { ts.tv_sec = 0; ts.tv_nsec = 0; }
+        unsigned long long nonce = ((unsigned long long)ts.tv_sec * 1000000000ULL) ^
+                                   (unsigned long long)ts.tv_nsec;
+        snprintf(path, tlen, "%s.tmp.%ld.%llu.%u", base, (long)getpid(), nonce, attempt);
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            *out_path = path;
+            return fd;
+        }
+        if (errno != EEXIST) break;
+    }
+    free(path);
+    return -1;
+}
+
 static void publish_status(const char *index_path, const AfHeader *h, uint64_t built_ms) {
     char *copy = strdup(index_path);
     if (!copy) return;
     char *slash = strrchr(copy, '/');
-    if (!slash) { free(copy); return; }
-    *slash = 0;
+    if (!slash) {
+        free(copy);
+        copy = strdup(".");
+    } else if (slash == copy) {
+        slash[1] = 0;
+    } else {
+        *slash = 0;
+    }
+    if (!copy) return;
     size_t need = strlen(copy) + strlen("/status.json") + 1;
     char *status_path = malloc(need);
     if (!status_path) { free(copy); return; }
     snprintf(status_path, need, "%s/status.json", copy);
-    size_t tneed = strlen(status_path) + 32;
-    char *tmp = malloc(tneed);
-    if (tmp) {
-        snprintf(tmp, tneed, "%s.tmp.%ld", status_path, (long)getpid());
-        FILE *f = fopen(tmp, "w");
-        if (f) {
-            fprintf(f, "{\"node\":\"atfind\",\"format\":%u,\"profile\":\"%s\",\"compressed\":%s,\"entries\":%" PRIu64
-                       ",\"dirs\":%" PRIu64 ",\"names\":%" PRIu64 ",\"blocks\":%" PRIu64
-                       ",\"index_bytes\":%" PRIu64 ",\"build_ms\":%" PRIu64 ",\"generation\":%" PRIu64 "}\n",
-                    AF_VERSION, profile_name((uint32_t)h->reserved), h->reserved ? "true" : "false",
-                    h->entry_count, h->dir_count, h->name_count, h->block_count,
-                    h->total_size, built_ms, h->generation);
-            if (fclose(f) != 0 || rename(tmp, status_path) != 0) unlink(tmp);
-        } else {
-            unlink(tmp);
+    free(copy);
+    char json[512];
+    int jn = snprintf(json, sizeof json,
+                      "{\"node\":\"atfind\",\"format\":%u,\"profile\":\"%s\",\"compressed\":%s,\"entries\":%" PRIu64
+                      ",\"dirs\":%" PRIu64 ",\"names\":%" PRIu64 ",\"blocks\":%" PRIu64
+                      ",\"index_bytes\":%" PRIu64 ",\"build_ms\":%" PRIu64 ",\"generation\":%" PRIu64 "}\n",
+                      AF_VERSION, profile_name((uint32_t)h->reserved), h->reserved ? "true" : "false",
+                      h->entry_count, h->dir_count, h->name_count, h->block_count,
+                      h->total_size, built_ms, h->generation);
+    if (jn > 0 && (size_t)jn < sizeof json) {
+        char *tmp = NULL;
+        int fd = open_tmp_file(status_path, &tmp);
+        if (fd >= 0) {
+            int ok = write_all(fd, json, (size_t)jn) && fsync(fd) == 0;
+            if (close(fd) != 0) ok = 0;
+            if (ok) {
+                if (rename(tmp, status_path) != 0) { unlink(tmp); ok = 0; }
+                else fsync_parent_dir(status_path);
+            } else {
+                unlink(tmp);
+            }
+            free(tmp);
         }
-        free(tmp);
     }
     free(status_path);
-    free(copy);
 }
 
 /* ---------- incremental refresh ---------- */
@@ -2653,6 +2703,9 @@ static int build_index(const char *root_in, const char *index_path, int quiet,
         if (!ok) goto done;
     }
 
+    free(bs.map);
+    bs.map = NULL;
+
     if (bs.ndirs == 0 || bs.noccs == 0 || bs.nnames == 0) {
         fprintf(stderr, "atfind: nothing indexed under %s\n", root);
         goto done;
@@ -2672,6 +2725,8 @@ static int build_index(const char *root_in, const char *index_path, int quiet,
         remap[old] = (uint32_t)ni;
     }
     g_sort_bs = NULL;
+    free(order);
+    order = NULL;
     free(bs.names);
     bs.names = sorted;
     bs.cap_names = bs.nnames;
@@ -2684,8 +2739,10 @@ static int build_index(const char *root_in, const char *index_path, int quiet,
     for (size_t i = 0; i < bs.noccs; i++) {
         if (bs.occs[i].name_id >= bs.nnames) goto done;
         bs.occs[i].name_id = remap[bs.occs[i].name_id];
-        if (bs.occs[i].dir_id >= bs.ndirs) goto done;
+        if ((bs.occs[i].packed >> 4) >= bs.ndirs) goto done;
     }
+    free(remap);
+    remap = NULL;
 
     /* CSR offsets + packed occurrences. */
     name_offsets = calloc(bs.nnames + 1, sizeof(uint32_t));
@@ -2703,9 +2760,13 @@ static int build_index(const char *root_in, const char *index_path, int quiet,
         uint32_t nid = bs.occs[i].name_id;
         uint32_t pos = cursor[nid]++;
         if (nid >= bs.nnames || pos >= bs.noccs) goto done;
-        if (bs.occs[i].dir_id >= (1u << 28)) goto done;
-        occ_arr[pos] = (bs.occs[i].dir_id << 4) | (uint32_t)(bs.occs[i].type & 0x0Fu);
+        occ_arr[pos] = bs.occs[i].packed;
     }
+    free(cursor);
+    cursor = NULL;
+    free(bs.occs);
+    bs.occs = NULL;
+    bs.cap_occs = 0;
 
     /* Front-coded name blocks (optionally zstd-compressed per 64-name block). */
     size_t blocks = (bs.nnames + AF_BLOCK_SIZE - 1) / AF_BLOCK_SIZE;
@@ -2761,6 +2822,14 @@ static int build_index(const char *root_in, const char *index_path, int quiet,
         if (name_data.len > UINT32_MAX) goto done;
         block_offsets[b + 1] = (uint32_t)name_data.len;
     }
+    free(blk_raw.data);
+    blk_raw.data = NULL; blk_raw.len = blk_raw.cap = 0;
+    free(bs.names);
+    bs.names = NULL;
+    bs.cap_names = 0;
+    free(bs.name_pool.data);
+    bs.name_pool.data = NULL;
+    bs.name_pool.len = bs.name_pool.cap = 0;
 
     /* Section buffers: compress the big flat sections too when zstd is on. */
     if (z_dirs) { if (!zstd_compress_to(bs.dirs, bs.ndirs * sizeof(AfDir2), &dirs_b)) goto done; }
@@ -2784,6 +2853,10 @@ static int build_index(const char *root_in, const char *index_path, int quiet,
     if (!block_meta) goto done;
     memcpy(block_meta, block_offsets, (blocks + 1) * 4);
     memcpy(block_meta + (blocks + 1) * 4, block_chks, blocks * 8);
+    free(block_offsets);
+    block_offsets = NULL;
+    free(block_chks);
+    block_chks = NULL;
 
     /* Layout */
     uint64_t off = sizeof(AfHeader);
@@ -2805,6 +2878,7 @@ static int build_index(const char *root_in, const char *index_path, int quiet,
     uint64_t name_data_off = off;
     off += name_data.len;
     uint64_t total = off;
+    if (total > UINT32_MAX || total > SIZE_MAX) goto done;
 
     AfHeader h;
     memset(&h, 0, sizeof h);
@@ -2839,13 +2913,10 @@ static int build_index(const char *root_in, const char *index_path, int quiet,
         fprintf(stderr, "atfind: cannot create cache directory for %s\n", index_path);
         goto done;
     }
-    size_t tlen = strlen(index_path) + 64;
-    char *tmp_path = malloc(tlen);
-    if (!tmp_path) goto done;
-    snprintf(tmp_path, tlen, "%s.tmp.%ld", index_path, (long)getpid());
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    char *tmp_path = NULL;
+    int fd = open_tmp_file(index_path, &tmp_path);
     if (fd < 0) {
-        fprintf(stderr, "atfind: cannot write %s: %s\n", tmp_path, strerror(errno));
+        fprintf(stderr, "atfind: cannot write index near %s: %s\n", index_path, strerror(errno));
         free(tmp_path);
         goto done;
     }
@@ -2879,16 +2950,7 @@ static int build_index(const char *root_in, const char *index_path, int quiet,
         free(tmp_path);
         goto done;
     }
-    char *pcopy = strdup(index_path);
-    if (pcopy) {
-        char *sl = strrchr(pcopy, '/');
-        if (sl) {
-            *sl = 0;
-            int dfd = open(pcopy, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            if (dfd >= 0) { fsync(dfd); close(dfd); }
-        }
-        free(pcopy);
-    }
+    fsync_parent_dir(index_path);
     free(tmp_path);
 
     if (!meta_write(index_path, &h, root, rl, bs.dirmeta, bs.ndirs) && !quiet)
@@ -3024,7 +3086,7 @@ static int parse_type_arg(const char *v, uint16_t *mask) {
 
 static void usage(FILE *out) {
     fprintf(out,
-        "atfind 0.6.0 — ATLAS constellation file index\n"
+        "atfind 0.6.1 — ATLAS constellation file index\n"
         "\n"
         "Usage:\n"
         "  atfind [OPTIONS] PATTERN\n"
@@ -3243,7 +3305,7 @@ int main(int argc, char **argv) {
             usage(stdout);
             return 0;
         } else if (!strcmp(a, "--version") || !strcmp(a, "-v")) {
-            puts("atfind 0.6.0");
+            puts("atfind 0.6.1");
             return 0;
         } else if (!strcmp(a, "--")) {
             for (int j = i + 1; j < argc && npos < 2; j++) pos_args[npos++] = argv[j];

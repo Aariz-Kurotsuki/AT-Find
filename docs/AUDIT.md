@@ -213,3 +213,27 @@ the header and +8 B per block (+8,472 B home, +3,448 B `/usr`).
   `AF_MAX_PATH`); peak RSS unchanged from 0.4.0 in repeated measurements.
 - Optional systemd user timer (`contrib/systemd/atfind-refresh.{service,timer}`)
   runs `atfind --refresh --quiet` at idle I/O priority; no daemon or polling.
+
+## v0.6.1 correctness/safety hardening
+
+- Packed occurrence scratch in the builder is now 8 bytes per entry
+  `((dir_id << 4) | type, name_id)` instead of 12, with a hard invariant
+  `dir_id < 2^28` enforced before packing; the decoder already validates
+  `dir_id < dir_count` and the type nibble in both scan and count paths.
+- Atomic replacement hardening: all temp files (index, sidecar, `status.json`)
+  are created uniquely with `O_CREAT | O_EXCL | O_NOFOLLOW` and mode 0600,
+  fully written with a zero-write guard, `fsync`ed, renamed, and their parent
+  directory `fsync`ed (best effort) so a crash cannot leave a half-written
+  index or stale directory entry.
+- Bounds/size guards: `name_data_size` and the final layout are rejected if
+  they exceed the 32-bit format offset space; `join_path` checks size overflow;
+  name/occurrence/directory growth paths check `SIZE_MAX` before `xrealloc`
+  and copy both directory arrays atomically on grow.
+- `tests/test_atfind.py` (`make check`) adds focused regression coverage:
+  `find` parity for a 0.6.0-style matrix, corrupt index headers, malformed
+  sidecars, concurrent file churn during repeated refresh, read-only cache
+  atomic-failure preservation, and low-memory clean failure (skipped for
+  sanitizer builds, whose runtime needs a large address space).
+- Full suite passes under normal, ASan+UBSan (`-fsanitize=address,undefined`)
+  builds; a 4 MB `RLIMIT_AS` probe fails cleanly with no partial index.
+

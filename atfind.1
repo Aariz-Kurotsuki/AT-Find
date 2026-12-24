@@ -1,4 +1,4 @@
-.TH ATFIND 1 "2026-12-24" "atfind 0.6.0" "User Commands"
+.TH ATFIND 1 "2026-12-24" "atfind 0.6.1" "User Commands"
 .SH NAME
 atfind \- compact, fast filename index for the ATLAS constellation
 .SH SYNOPSIS
@@ -194,6 +194,33 @@ The index's own cache directory contents are excluded from indexing so that
 refreshing does not continuously dirty the tree; the directory entry itself
 remains visible.
 If the index directory is the walk root, this exclusion is disabled.
+.SH REFRESH TIMER
+The index is a snapshot; refresh it manually, from a hook, or with the optional
+systemd user units shipped in
+.IR contrib/systemd/ .
+The timer runs
+.B atfind --refresh --quiet
+after two minutes from login and every 15 minutes thereafter, with idle I/O
+priority
+.RB ( Nice=10 ,
+.IR IOSchedulingClass=idle ).
+There is no daemon or polling loop, and a no-change refresh rewrites nothing.
+.PP
+For a source install,
+.B make install-timer
+installs the units under
+.I ~/.config/systemd/user
+and enables them for the current user;
+.B make uninstall-timer
+disables and removes them.
+Packaged installs place the units in
+.I /usr/lib/systemd/user
+but do
+.B not
+enable the timer automatically; opt in with
+.B systemctl --user enable --now atfind-refresh.timer
+if you want it.
+
 .SH FILES
 .TP
 .I $ATFIND_INDEX

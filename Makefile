@@ -42,9 +42,12 @@ install-timer: install
 		systemctl --user daemon-reload && systemctl --user enable --now atfind-refresh.timer; \
 	fi
 
+check: atfind
+	ATFIND_BIN=./atfind python3 tests/test_atfind.py
+
 uninstall-timer:
 	@if [ -z "$(DESTDIR)" ]; then systemctl --user disable --now atfind-refresh.timer 2>/dev/null || true; fi
 	rm -f $(DESTDIR)$(SYSTEMD_USER_DIR)/atfind-refresh.service $(DESTDIR)$(SYSTEMD_USER_DIR)/atfind-refresh.timer
 	@if [ -z "$(DESTDIR)" ]; then systemctl --user daemon-reload 2>/dev/null || true; fi
 
-.PHONY: all clean install uninstall install-timer uninstall-timer
+.PHONY: all clean check install uninstall install-timer uninstall-timer

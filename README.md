@@ -24,8 +24,8 @@ make uninstall-timer          # disable/remove the timer
 man atfind                    # manual page (source: atfind.1)
 ```
 
-Local Arch packaging files live in `packaging/aur/` (`PKGBUILD` + source tarball
-instructions); see the comments there.
+Arch packaging files live in `packaging/aur/`; the PKGBUILD builds from the
+pinned GitHub tag archive with a verified SHA-256 (no local tarball needed).
 
 ## Use
 
@@ -154,7 +154,9 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for measured comparisons against
   the optional systemd user timer with `make install-timer`: it runs
   `atfind --refresh --quiet` at idle I/O priority after 2 minutes and every
   15 minutes (no daemon, no polling loop, and no-change refreshes rewrite
-  nothing). Disable with `make uninstall-timer`.
+  nothing). Disable with `make uninstall-timer`. Packaged installs ship the
+  units but leave the timer disabled by default; enable it explicitly with
+  `systemctl --user enable --now atfind-refresh.timer` if you want it.
 - Checksums are 64-bit non-cryptographic integrity checks for accidental
   corruption, not tamper protection. Verification is lazy: sections are verified
   before use and name blocks as decoded, so damage in a section you never touch
