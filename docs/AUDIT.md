@@ -129,7 +129,7 @@ the header and +8 B per block (+8,472 B home, +3,448 B `/usr`).
   meta/index fuzz cases (refresh + queries) produced 0 crashes/UB; these 1,200
   v4 cases bring the v3/v4-era cumulative total to 8,090; 150 bounded v0.5
   corrupt-index query cases (regex/path/type/limit/JSON/NUL) add 150 more
-  (10,624 including the earlier v1/v2 cases).
+  (10,924 including the earlier cases).
 - Format compatibility: v4 indexes are rejected cleanly by older or `NO_ZSTD=1`
   builds where compressed; v2/v3 indexes are rejected and fall back to direct walk
   until rebuilt. `make NO_ZSTD=1` writes raw v4 indexes and rejects compressed v4
@@ -190,7 +190,7 @@ the header and +8 B per block (+8,472 B home, +3,448 B `/usr`).
 - Checksums are 64-bit non-cryptographic integrity checks for accidental
   corruption, not tamper protection; verification is lazy (sections on first use,
   name blocks as decoded), so damage in an unused section may go unnoticed until a
-  later query/refresh. Corrupt data still returns clean errors/fallback; 10,474
+  later query/refresh. Corrupt data still returns clean errors/fallback; 10,924
   cumulative fuzz cases (including 1,200 v4 checksum cases and 150 v0.5
   query-option cases) confirm no
   out-of-bounds reads on the tested builds.
