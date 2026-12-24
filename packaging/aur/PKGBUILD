@@ -1,24 +1,16 @@
 # Maintainer: Aariz-Kurotsuki <blackshores.org@gmail.com>
 #
-# Local release tarball (deterministic; regenerated from the project tree):
-#   tar -C /tmp/af-pkg-src --sort=name --mtime='2026-12-23 00:00:00 UTC' \
-#       --owner=0 --group=0 --numeric-owner -cf - atfind-0.6.0 \
-#     | gzip -n -9 > atfind-0.6.0.tar.gz
-# where /tmp/af-pkg-src/atfind-0.6.0 contains src/atfind.c,
-# Makefile, README.md, LICENSE, atfind.1, .gitignore, docs/ and contrib/.
+# Built from the published GitHub tag archive, pinned by version and verified
+# with a SHA-256 of the downloaded tarball (no local tarball or SKIP sums).
+# Refresh checksums after a new release with `makepkg -g` (or `updpkgsums`).
 #
-# Local build/validation:
-#   cp atfind-0.6.0.tar.gz PKGBUILD /tmp/af-pkg/ && cd /tmp/af-pkg
-#   makepkg -f
-#
-# Before publishing to the AUR, either upload this tarball together with the
-# PKGBUILD or switch source to the published tag archive and refresh
-# sha256sums with `updpkgsums`/`makepkg -g`:
-#   source=("https://github.com/Aariz-Kurotsuki/AT-Find/archive/refs/tags/v$pkgver.tar.gz")
-#   sha256sums=('...')
+# Validate locally from a temporary copy so makepkg's src/ build directory
+# cannot collide with the project's src/ directory:
+#   mkdir -p /tmp/af-pkg && cp packaging/aur/PKGBUILD /tmp/af-pkg/
+#   cd /tmp/af-pkg && makepkg -f
 
 pkgname=atfind
-pkgver=0.6.0
+pkgver=0.6.1
 pkgrel=1
 pkgdesc="Compact, fast filename index for the ATLAS constellation"
 arch=('x86_64' 'aarch64')
@@ -26,16 +18,16 @@ url="https://github.com/Aariz-Kurotsuki/AT-Find"
 license=('MIT')
 depends=('glibc' 'zstd')
 makedepends=('pkgconf')
-source=("$pkgname-$pkgver.tar.gz")
-sha256sums=('c5373ca98b518efb2c50e5843bdea2488591688cf954e60ab9c2bf355f2842ac')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/Aariz-Kurotsuki/AT-Find/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('6061da969b9292b76102645f1414c6f5999ce9c1eee4d76f42a70b90d7f47073')
 
 build() {
-  cd "$pkgname-$pkgver"
+  cd "AT-Find-$pkgver"
   make PREFIX=/usr
 }
 
 package() {
-  cd "$pkgname-$pkgver"
+  cd "AT-Find-$pkgver"
   make PREFIX=/usr DESTDIR="$pkgdir" install
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -d "$pkgdir/usr/lib/systemd/user"

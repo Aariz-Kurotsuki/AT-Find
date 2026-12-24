@@ -420,3 +420,35 @@ warm page cache unless noted):
 8. **Naming/migration**: Is keeping `$ATLAS_FIND_INDEX` as legacy fallback
    and `~/.cache-mango/atfind` the right migration path, or should there be
    an explicit `--migrate`/one-time copy step for old `~/.cache-mango/atlas-find`?
+
+---
+
+## Addendum: 0.6.1 hardening pass (post-review)
+
+Actions taken in response to the technical review, without expanding the
+architecture:
+
+- **P1 correctness/safety**: audited packed-occurrence invariants, lazy section
+  verification, `emit_occurrences()`/`query_index()`, path joining and format
+  offset bounds. Temp files for index/sidecar/status are now unique and
+  `O_EXCL|O_NOFOLLOW` with 0600, zero-write guarded, `fsync`ed, renamed and
+  parent-directory synced (best effort). Size-overflow guards added on growth
+  paths; directory table growth is atomic across both arrays.
+- **Tests**: `tests/test_atfind.py` + `make check` cover `find` parity, corrupt
+  index headers, malformed sidecars, concurrent churn during refresh, read-only
+  cache atomic-failure preservation, and low-memory clean failure. Passes under
+  normal and ASan+UBSan builds.
+- **P2 release quality**: version bumped to 0.6.1; timer installation and
+  opt-in behavior documented in the man page and README (packaged units stay
+  disabled); `PKGBUILD` now builds from the published `v0.6.1` GitHub tag
+  archive with pinned SHA-256
+  (`6061da969b9292b76102645f1414c6f5999ce9c1eee4d76f42a70b90d7f47073`), validated
+  with `makepkg -f`. Local tarball instructions removed.
+- **P3 build memory**: occurrence scratch packed 12 B → 8 B/entry; traversal,
+  sort, occurrence, name-block and block-table intermediates are freed at last
+  use. Full `/usr` build peak RSS dropped from ~30.7–32.3 MB to ~16.7–17.0 MB
+  with byte-identical 3,758,669 B index output.
+- **Still deferred by design**: in-place section patching/delta log, query
+  thread pool, indexed metadata filters, recursive watchers, `--migrate`.
+  AUR upload remains blocked on the maintainer's account issue; `PKGBUILD` and
+  local package validation are ready.
