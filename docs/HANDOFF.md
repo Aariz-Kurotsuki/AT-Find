@@ -484,8 +484,10 @@ and the default index layout unchanged:
   preserves those flags, doing a full rebuild with the filters intact.
 - **Tests/docs:** `tests/test_atfind.py::test_filters_ignore_follow` covers the
   new CLI and build paths; man page, README, AUDIT and BENCHMARKS updated;
-  version strings now 0.7.0. PKGBUILD should be updated to `v0.7.0` tag archive
-  with its SHA-256 after the tag is pushed.
+  version strings now 0.7.0. `packaging/aur/PKGBUILD` now builds from the
+  pushed `v0.7.0` tag archive with SHA-256
+  `c6a58ee4322b001b45f83bea72f4e868b49ed8d0b723f0061c768935a55a288d` and was
+  validated with `makepkg -f` (package `atfind-0.7.0-1-x86_64.pkg.tar.zst`).
 
 Still deferred: content search, indexed size/mtime/permission metadata (would
 grow the index/format), query thread pool, watchers, `.git/info/exclude` /
