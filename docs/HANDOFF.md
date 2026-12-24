@@ -488,6 +488,8 @@ and the default index layout unchanged:
   pushed `v0.7.0` tag archive with SHA-256
   `c6a58ee4322b001b45f83bea72f4e868b49ed8d0b723f0061c768935a55a288d` and was
   validated with `makepkg -f` (package `atfind-0.7.0-1-x86_64.pkg.tar.zst`).
+  Follow-up 0.7.1 optimizes `--follow` (stats only dirs/symlinks/unknown) and
+  updates the package to the pushed `v0.7.1` tag archive.
 
 Still deferred: content search, indexed size/mtime/permission metadata (would
 grow the index/format), query thread pool, watchers, `.git/info/exclude` /
