@@ -2,7 +2,7 @@
 
 Laptop: Intel i3-2370M (4 threads), HDD/btrfs, 1.72M entries under
 `/home/artix` (1.44M files), warm page cache unless noted. Times are medians
-through a shell for comparators; `atlas-find` direct-exec medians. RAPL package
+through a shell for comparators; `atfind` direct-exec medians. RAPL package
 energy is indicative only (idle baseline drifted 6–16 W from background apps).
 Library: libzstd 1.6.0, level 6. `index.bin` lives on the btrfs HDD (`/home`),
 not tmpfs; cold tests evict index pages only.
@@ -11,8 +11,8 @@ not tmpfs; cold tests evict index pages only.
 
 | Tool | Wall | CPU | Peak RSS | Result |
 | --- | --- | --- | --- | --- |
-| atlas-find v2 (index scan) | 28.2 ms | 27.7 ms | 13.9 MB | 122 |
-| atlas-find v2 (`--exact` basename) | 1.1 ms | 0.8 ms | 13.9 MB | 1 |
+| atfind v2 (index scan) | 28.2 ms | 27.7 ms | 13.9 MB | 122 |
+| atfind v2 (`--exact` basename) | 1.1 ms | 0.8 ms | 13.9 MB | 1 |
 | find | 4563 ms | 3.97 s | 22 MB | ~121 |
 | fd | 2050 ms | 6.08 s | 90 MB | ~121 |
 | plocate | not indexed (0 home paths in system DB) | — | — | — |
@@ -21,7 +21,7 @@ not tmpfs; cold tests evict index pages only.
 
 | Tool | Wall | CPU | Peak RSS | Result |
 | --- | --- | --- | --- | --- |
-| atlas-find v2 (index scan) | 13.0 ms | 12.5 ms | 14.0 MB | 502 |
+| atfind v2 (index scan) | 13.0 ms | 12.5 ms | 14.0 MB | 502 |
 | plocate (whole DB, all roots) | 25.8 ms | 25.5 ms | 14.1 MB | 711 |
 | fd | 506 ms | 1.46 s | 57 MB | 502 |
 | rg | 635 ms | 1.49 s | 37 MB | 488 |
@@ -155,7 +155,7 @@ prints the root.
 - Home index rebuilt default hybrid: 1,725,062 entries, 537,533 names, 128,214
   dirs, 1,050 blocks, 12,964,648 bytes, build 4.23 s warm.
 - Counts matched `find` after final rebuild: `*.desktop` 123 home (full sorted
-  path output identical), `-i atlas` 302, exact `atlas_find.c` 1. `/usr` v3
+  path output identical), `-i atlas` 302, exact `atfind.c` 1. `/usr` v3
   `*.desktop` count 503 matches `find /usr -name '*.desktop'` (includes 4
   directory entries, 489 regular files; plocate returns 711 across all indexed
   roots). Earlier v2/fd/find benchmark rows above counted 502 at that time.
@@ -185,3 +185,27 @@ evaluate every unique name or full path respectively.
 - all count 14.4 ms; all paths 444.7 ms (reusable path buffer, down from 512 ms
   in the v4 measurement).
 - Index and sidecar sizes are unchanged (format 4): 3,758,669 B + 158,697 B.
+
+
+## v0.6 query extensions and memory (0.6.0)
+
+- Peak RSS (median of 3 runs on the same v4 `/usr` and home indexes) is
+  unchanged vs 0.4.0: `/usr` wildcard count ~5.1–5.4 MB, `/usr` paths ~7.7 MB,
+  exact count ~3.3 MB, home `*` count ~12.8–12.9 MB, home `*.desktop` paths
+  ~22.5 MB. Differences between 0.4.0 and 0.5.0 were allocator/page noise.
+- The 0.5.0 path buffer allocation is now lazy and growable (starts at 256 B
+  instead of always reserving 64 KB), so path output no longer carries an
+  unconditional buffer. Binary size grew ~19 KB from 0.4.0 to 0.5.0; the 0.6.0
+  local `-O2 -g` binary is 256,608 bytes (was 242,456 at 0.5.0).
+- `--exclude` and `--maxdepth` were validated for parity with `find` on both
+  indexed and direct-walk paths: basename glob/exact excludes, path glob and
+  substring excludes, maxdepth 0–3, combined maxdepth+type+exclude, JSON/limit
+  and error exit codes all matched.
+- Optional systemd user timer: `OnStartupSec=2min`, `OnUnitActiveSec=15min`,
+  `RandomizedDelaySec=60`, service `Nice=10` and `IOSchedulingClass=idle`.
+  The service is a transient oneshot; refreshing a drifting home peaked at
+  ~103 MB and ~1.4 s CPU over 2.3 s (index build memory) and then exits. Idle
+  cost between refreshes is zero; no daemon or polling process remains.
+- Renamed project/command to `atfind`; legacy `$ATLAS_FIND_INDEX` is still read
+  if `$ATFIND_INDEX` is unset. Default cache prefers
+  `~/.cache-mango/atfind/index.bin` when `~/.cache-mango` exists.

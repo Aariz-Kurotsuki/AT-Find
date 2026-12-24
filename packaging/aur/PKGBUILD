@@ -2,32 +2,32 @@
 #
 # Local release tarball (deterministic; regenerated from the project tree):
 #   tar -C /tmp/af-pkg-src --sort=name --mtime='2026-12-23 00:00:00 UTC' \
-#       --owner=0 --group=0 --numeric-owner -cf - atlas-find-0.5.0 \
-#     | gzip -n -9 > atlas-find-0.5.0.tar.gz
-# where /tmp/af-pkg-src/atlas-find-0.5.0 contains src/atlas_find.c,
-# Makefile, README.md, LICENSE, atlas-find.1, .gitignore and docs/.
+#       --owner=0 --group=0 --numeric-owner -cf - atfind-0.6.0 \
+#     | gzip -n -9 > atfind-0.6.0.tar.gz
+# where /tmp/af-pkg-src/atfind-0.6.0 contains src/atfind.c,
+# Makefile, README.md, LICENSE, atfind.1, .gitignore, docs/ and contrib/.
 #
 # Local build/validation:
-#   cp atlas-find-0.5.0.tar.gz PKGBUILD /tmp/af-pkg/ && cd /tmp/af-pkg
+#   cp atfind-0.6.0.tar.gz PKGBUILD /tmp/af-pkg/ && cd /tmp/af-pkg
 #   makepkg -f
 #
 # Before publishing to the AUR, either upload this tarball together with the
 # PKGBUILD or switch source to the published tag archive and refresh
 # sha256sums with `updpkgsums`/`makepkg -g`:
-#   source=("https://github.com/Aariz-Kurotsuki/atlas-find/archive/refs/tags/v$pkgver.tar.gz")
+#   source=("https://github.com/Aariz-Kurotsuki/AT-Find/archive/refs/tags/v$pkgver.tar.gz")
 #   sha256sums=('...')
 
-pkgname=atlas-find
-pkgver=0.5.0
+pkgname=atfind
+pkgver=0.6.0
 pkgrel=1
 pkgdesc="Compact, fast filename index for the ATLAS constellation"
 arch=('x86_64' 'aarch64')
-url="https://github.com/Aariz-Kurotsuki/atlas-find"
+url="https://github.com/Aariz-Kurotsuki/AT-Find"
 license=('MIT')
 depends=('glibc' 'zstd')
 makedepends=('pkgconf')
 source=("$pkgname-$pkgver.tar.gz")
-sha256sums=('38e91c832c593b3b50cef88b65511016d1e3490d500a44a439d95a2c8d33cc9f')
+sha256sums=('c5373ca98b518efb2c50e5843bdea2488591688cf954e60ab9c2bf355f2842ac')
 
 build() {
   cd "$pkgname-$pkgver"
@@ -38,4 +38,9 @@ package() {
   cd "$pkgname-$pkgver"
   make PREFIX=/usr DESTDIR="$pkgdir" install
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -d "$pkgdir/usr/lib/systemd/user"
+  install -Dm644 contrib/systemd/atfind-refresh.timer "$pkgdir/usr/lib/systemd/user/atfind-refresh.timer"
+  sed 's|%h/.local/bin/atfind|/usr/bin/atfind|' contrib/systemd/atfind-refresh.service \
+    > "$pkgdir/usr/lib/systemd/user/atfind-refresh.service"
+  chmod 644 "$pkgdir/usr/lib/systemd/user/atfind-refresh.service"
 }

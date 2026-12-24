@@ -1,20 +1,20 @@
-.TH ATLAS-FIND 1 "2026-12-24" "atlas-find 0.5.0" "User Commands"
+.TH ATFIND 1 "2026-12-24" "atfind 0.6.0" "User Commands"
 .SH NAME
-atlas-find \- compact, fast filename index for the ATLAS constellation
+atfind \- compact, fast filename index for the ATLAS constellation
 .SH SYNOPSIS
-.B atlas-find
+.B atfind
 [\fIOPTIONS\fR] \fIPATTERN\fR
 .br
-.B atlas-find
+.B atfind
 \fB\-\-build\fR [\fIDIRECTORY\fR]
 .br
-.B atlas-find
+.B atfind
 \fB\-\-refresh\fR [\fIDIRECTORY\fR]
 .br
-.B atlas-find
+.B atfind
 \fB\-\-status\fR [\fB\-\-json\fR]
 .SH DESCRIPTION
-.B atlas-find
+.B atfind
 searches a user-owned mmap-able index of file and directory names under a
 root directory (the current user's home by default).
 Patterns are matched against the basename by default.
@@ -85,6 +85,19 @@ any; long names such as
 .BR file ", " dir ", " link " and " socket
 are also accepted.
 Uses the type already stored in the index.
+.TP
+.BR \-E ", " \-\-exclude " GLOB"
+Exclude matching entries. Without a slash,
+.I GLOB
+is matched against the basename; if it contains a slash it is matched against
+the full path (a non-wildcard path is a case-smart substring match).
+May be repeated up to 64 times.
+.TP
+.BR \-d ", " \-\-maxdepth " N"
+Do not descend below depth
+.IR N ,
+where direct children of the root are depth 1.
+A depth of 0 matches nothing.
 .TP
 .BR \-0 ", " \-\-null
 Terminate printed paths with NUL instead of newline.
@@ -183,15 +196,22 @@ remains visible.
 If the index directory is the walk root, this exclusion is disabled.
 .SH FILES
 .TP
-.I $ATLAS_FIND_INDEX
+.I $ATFIND_INDEX
 Explicit index path, if set.
 .TP
-.I $XDG_CACHE_HOME/atlas-find/index.bin
+.I $XDG_CACHE_HOME/atfind/index.bin
 Default index when
 .B XDG_CACHE_HOME
 is set.
 .TP
-.I ~/.cache/atlas-find/index.bin
+.I ~/.cache-mango/atfind/index.bin
+Default index when
+.B XDG_CACHE_HOME
+is unset and
+.I ~/.cache-mango
+exists (ATLAS constellation cache convention).
+.TP
+.I ~/.cache/atfind/index.bin
 Default index otherwise.
 .TP
 .I index.bin.meta
@@ -207,11 +227,22 @@ Default root directory and fallback for the cache path.
 .TP
 .B XDG_CACHE_HOME
 Base directory for the default index when
-.B ATLAS_FIND_INDEX
+.B ATFIND_INDEX
 is unset.
+If it is unset and
+.I ~/.cache-mango
+exists, the default is
+.IR ~/.cache-mango/atfind/index.bin ;
+otherwise it is
+.IR ~/.cache/atfind/index.bin .
 .TP
-.B ATLAS_FIND_INDEX
+.B ATFIND_INDEX
 Overrides the default index path.
+The legacy name
+.B ATLAS_FIND_INDEX
+is also accepted when
+.B ATFIND_INDEX
+is unset.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -227,34 +258,34 @@ Invalid command-line usage.
 .SH EXAMPLES
 .TP
 .EX
-atlas-find --build ~
+atfind --build ~
 .EE
 Build the default hybrid index for the home directory.
 .TP
 .EX
-atlas-find --refresh ~
+atfind --refresh ~
 .EE
 Incrementally refresh the home index.
 .TP
 .EX
-atlas-find '*.desktop'
-atlas-find -i atlas
-atlas-find --exact atlas_find.c
-atlas-find --regex '\.(c|h)$'
-atlas-find --path '*/src/*.c'
-atlas-find -t f -l 5 '*.desktop'
-atlas-find --count '*.c'
-atlas-find --json '*.desktop'
+atfind '*.desktop'
+atfind -i atlas
+atfind --exact atfind.c
+atfind --regex '\.(c|h)$'
+atfind --path '*/src/*.c'
+atfind -t f -l 5 '*.desktop'
+atfind --count '*.c'
+atfind --json '*.desktop'
 .EE
 .TP
 .EX
-atlas-find -0 '*.c' | xargs -0 ls -l
+atfind -0 '*.c' | xargs -0 ls -l
 .EE
 Pipe NUL-delimited paths safely.
 Query the index.
 .TP
 .EX
-atlas-find --status --json
+atfind --status --json
 .EE
 Print index metadata for statusline or constellation integration.
 .SH NOTES

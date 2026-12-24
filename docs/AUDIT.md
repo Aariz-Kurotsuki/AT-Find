@@ -1,13 +1,13 @@
 # Safety, resource and reliability audit
 
-Date: 2026-12-24. Binary: `atlas-find 0.4.0` (v4 format with per-section checksums + incremental refresh, C, 2,969 lines, 218 KiB, libc + optional libzstd).
+Date: 2026-12-24. Binary: `atfind 0.4.0` audit baseline; renamed to `atfind` and extended in 0.6.0 (v4 format unchanged, C, libc + optional libzstd). See the v0.5/v0.6 notes below.
 
 ## Checks run
 
 | Check | Result |
 | --- | --- |
 | ASan + UBSan basic build/query/exact/direct/status/error paths | clean, no leaks |
-| Corrupt/truncated index fuzzing (ASan/UBSan): 716 v1, 1,668 v2, 4,590 v3 profiles, 1,400 refresh sidecar/index, 900 after path-cache patch, 1,200 v4 checksum meta/index refresh + queries, 150 v0.5 regex/path/type/limit queries | 0 crashes / UB reports (10,624 total: 2,384 v1/v2 + 8,240 v3/v4-era) |
+| Corrupt/truncated index fuzzing (ASan/UBSan): 716 v1, 1,668 v2, 4,590 v3 profiles, 1,400 refresh sidecar/index, 900 after path-cache patch, 1,200 v4 checksum meta/index refresh + queries, 150 v0.5 regex/path/type/limit queries, 300 v0.6 exclude/maxdepth fallback queries | 0 crashes / UB reports (10,924 total: 2,384 v1/v2 + 8,540 v3/v4/v0.5/v0.6-era) |
 | v4 checksum corruption tests (root, block directory, dirs, offsets, occurrences, name blocks, header checksum, meta payload/magic) | detected before use: invalid root/block/header falls back to walk; section/block damage returns clean error; refresh falls back to full rebuild |
 | Concurrent queries during atomic rebuilds (hybrid) | 120/120 correct, 0 failures |
 | Concurrent refresh + queries (25 refreshes, 28 queries) | 0 failures; final state identical to `find` |
@@ -24,7 +24,7 @@ Date: 2026-12-24. Binary: `atlas-find 0.4.0` (v4 format with per-section checksu
 
 ## Footprint and resource use
 
-| Measure | atlas-find (hybrid default) | find | fd | rg | plocate |
+| Measure | atfind (hybrid default) | find | fd | rg | plocate |
 | --- | --- | --- | --- | --- | --- |
 | Binary | 218 KiB (223,000 B), libc + libzstd (raw build: libc only) | 268 KB | 3.5 MB | 5.5 MB | 331 KB |
 | Persistent index | 13.01 MB (12.41 MiB) home + 677 KB `.meta` (v3 fast ~18.19 / compact ~7.36; v4 adds 8.4 KB checksum metadata); `/usr` 3.76 MB + 159 KB `.meta` | 0 | 0 | 0 | 13 MB system |
@@ -197,3 +197,19 @@ the header and +8 B per block (+8,472 B home, +3,448 B `/usr`).
 - Format v4 is not backward-compatible with v2/v3 indexes; rebuild with `--build`
   after upgrading.
 - `status.json` is 0644 while `index.bin` is 0600; it contains counts only, no paths.
+
+
+## v0.6 rename and filter checks
+
+- Renamed binary, source file, man page, cache path, package and docs from
+  `atlas-find` to `atfind`; legacy `$ATLAS_FIND_INDEX` fallback retained.
+- `--exclude` (max 64 patterns; basename globs or full-path when the pattern
+  contains `/`) and `--maxdepth` (bounded depth walk, `index_ensure_depths()`
+  validates parent chains and overflow) added without changing on-disk format.
+- Parity with `find` confirmed for indexed and direct-walk queries: exclude
+  exact/glob/path/substring, maxdepth 0–3, combined type+exclude+maxdepth,
+  JSON/limit, NUL and error exit codes.
+- Path formatting buffer is now lazy/growable (256 B initial, bounded by
+  `AF_MAX_PATH`); peak RSS unchanged from 0.4.0 in repeated measurements.
+- Optional systemd user timer (`contrib/systemd/atfind-refresh.{service,timer}`)
+  runs `atfind --refresh --quiet` at idle I/O priority; no daemon or polling.

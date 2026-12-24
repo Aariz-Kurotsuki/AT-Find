@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh atfind filename index
+Documentation=man:atfind(1)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/atfind --refresh --quiet
+Nice=10
+IOSchedulingClass=idle
