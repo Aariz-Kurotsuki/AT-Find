@@ -1,4 +1,4 @@
-.TH ATFIND 1 "2026-12-24" "atfind 0.6.1" "User Commands"
+.TH ATFIND 1 "2026-12-24" "atfind 0.7.0" "User Commands"
 .SH NAME
 atfind \- compact, fast filename index for the ATLAS constellation
 .SH SYNOPSIS
@@ -99,7 +99,82 @@ Do not descend below depth
 where direct children of the root are depth 1.
 A depth of 0 matches nothing.
 .TP
-.BR \-0 ", " \-\-null
+.BI \-\-size " SPEC"
+Filter by file size:
+.IR SPEC
+is
+.RI [ + | \- ] N [ c | k | M | G | T ]
+(bytes, KiB, MiB, GiB, TiB; default bytes).
+.B +N
+matches larger than N,
+.B \-N
+smaller than N, and bare
+.B N
+exactly N bytes.
+Requires filesystem metadata, so queries walk the tree directly instead of
+using the index.
+.TP
+.BI \-\-mtime " SPEC"
+Filter by age:
+.BI + N
+matches older than N units and
+.BI \- N
+newer than N units; suffixes are
+.BR s ", " m ", " h ", " d " (days), and " w
+(bare N means days and older than N days).
+Requires a direct walk.
+.TP
+.BI \-\-perm " SPEC"
+Filter by permission bits (octal, including special bits).
+.BI MODE
+matches exactly,
+.BI \- MODE
+requires all bits set, and
+.BI / MODE
+requires any bit set.
+Requires a direct walk.
+.TP
+.B \-\-ignore
+Respect
+.IR .gitignore ,
+.IR .ignore ,
+and
+.IR .fdignore
+files while walking, and skip dotfiles unless
+.B \-\-hidden
+is given.
+Rules support
+.BR ! ,
+.BR * ,
+.BR ? ,
+bracket classes,
+.B ** ,
+anchored patterns, and trailing
+.B /
+directory-only patterns; nested ignore files inherit and override parent rules.
+Ignored directories are not descended.
+When building an index, the filter is recorded in the index header and
+remembered by later queries and refreshes.
+.TP
+.B \-\-no-ignore
+Disable ignore rules, overriding an index built with
+.BR \-\-ignore
+(or a preceding
+.BR \-\-ignore ).
+.TP
+.B \-\-hidden
+Include dotfiles when ignore rules are active.
+.TP
+.BR \-L ", " \-\-follow
+Follow symlinked directories. Symbolic-link loops are prevented with an
+ancestor
+.BR dev / ino
+chain, a depth limit and a bounded followed-directory budget.
+Symlinks that close a loop or cannot be resolved are still listed as links.
+When building an index, following is recorded in the header; queries using a
+non-follow index walk directly instead.
+.TP
+.BR \-0 ", " \\-\\-null
 Terminate printed paths with NUL instead of newline.
 Incompatible with
 .BR \-\-json .
@@ -169,6 +244,12 @@ index is rewritten atomically.
 If nothing changed, no files are rewritten.
 A missing, corrupt, or mismatched sidecar, or an incompatible index format,
 falls back to a full build.
+Indexes built with
+.B \-\-ignore
+or
+.B \-\-follow
+are rebuilt fully (preserving those filters unless overridden) because the
+incremental sidecar does not record ignore contexts or followed directories.
 .TP
 .B \-\-status
 Print information about the index (root, format, profile, counts, size).
@@ -181,6 +262,11 @@ table, name-offset table, occurrence table, and front-coded name blocks
 Each section and each name block carries a 64-bit non-cryptographic integrity
 checksum intended to detect accidental corruption; checksums are verified
 lazily before the data is used.
+Reserved header bits record the build-time
+.B \-\-ignore
+and
+.B \-\-follow
+filters; other format-v4 indexes remain byte-compatible.
 The sidecar
 .I index.bin.meta
 carries its own payload checksum and index identity.
@@ -326,8 +412,18 @@ and never searches file contents.
 .BR \-\-regex " and " \-\-path
 are slower than basename wildcards because they evaluate every unique name or
 full path.
-No size, mtime, permission or content filters are available; symlinked
-directories are not traversed.
+Size, mtime and permission filters are available but require a direct walk
+rather than the index; file contents are never searched.
+.B \-\-ignore
+and
+.BR \-\-follow
+are opt-in (when building an index, queries and refreshes remember them);
+default traversal does not follow symlinked directories.
+Indexes built with
+.B \-\-ignore
+or
+.B \-\-follow
+are rebuilt fully on refresh.
 .SH SEE ALSO
 .BR find (1),
 .BR fd (1),

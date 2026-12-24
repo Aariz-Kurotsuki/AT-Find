@@ -452,3 +452,41 @@ architecture:
   thread pool, indexed metadata filters, recursive watchers, `--migrate`.
   AUR upload remains blocked on the maintainer's account issue; `PKGBUILD` and
   local package validation are ready.
+
+---
+
+## Addendum: 0.7.0 feature-completeness pass
+
+Added the remaining commonly expected search surface while keeping format v4
+and the default index layout unchanged:
+
+- **Metadata filters:** `--size [+|-]N[c|k|M|G|T]`, `--mtime [+|-]N[s|m|h|d|w]`
+  (bare N = older than N days), `--perm MODE`, `-MODE` (all bits), `/MODE`
+  (any bit). These require filesystem metadata, so they force the bounded
+  direct walk; `--verbose` explains why. They are not stored in the index.
+- **Ignore rules:** `--ignore` enables per-directory `.gitignore`, `.ignore`
+  and `.fdignore` parsing (negation, anchoring, `*`, `?`, bracket classes,
+  `**`, trailing-slash directory patterns, nested override, inherited parent
+  rules) and skips dotfiles unless `--hidden`; `--no-ignore` overrides.
+  Ignored directories are not descended. Budgets: 64 KiB read per directory,
+  4096 rules/directory, 4096 bytes/pattern.
+- **Symlink following:** `-L/--follow` traverses symlinked directories with
+  ancestor `(dev, ino)` cycle detection, max depth 1024, max path 65536, and a
+  1,000,000 followed-directory arena cap. Loop-closing/unresolvable links are
+  recorded as links. Non-nested aliases to the same directory can each appear.
+- **Index integration:** build flags `AF_F_IGNORE=256` and `AF_F_FOLLOW=512`
+  occupy reserved bits in the v4 header (`reserved`), with sidecar flag bit
+  `AF_META_F_IGNORE`. Header rejection and sidecar validation accept them.
+  Queries/direct-walk fallbacks adopt an index's ignore/follow filters unless
+  overridden; metadata filters on ignored/follow indexes honor them.
+- **Refresh:** `try_incremental_refresh` refuses indexes carrying ignore/follow
+  flags; plain `--refresh` (including the timer) reads the old header and
+  preserves those flags, doing a full rebuild with the filters intact.
+- **Tests/docs:** `tests/test_atfind.py::test_filters_ignore_follow` covers the
+  new CLI and build paths; man page, README, AUDIT and BENCHMARKS updated;
+  version strings now 0.7.0. PKGBUILD should be updated to `v0.7.0` tag archive
+  with its SHA-256 after the tag is pushed.
+
+Still deferred: content search, indexed size/mtime/permission metadata (would
+grow the index/format), query thread pool, watchers, `.git/info/exclude` /
+global excludes, AUR upload (account issue).

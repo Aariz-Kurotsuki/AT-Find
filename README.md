@@ -10,8 +10,9 @@ Written in C (single file; libc, optional libzstd).
 contained **zero** `/home/artix` entries. `atfind` keeps a user-owned,
 mmap-able index of your home: wildcard/name searches take ~29 ms, exact lookups
 ~1 ms, the index is ~12 MB, and there is no daemon. Queries also cover POSIX
-extended regex, full-path matching, type filters, limits, JSON, and NUL-delimited
-output — still with no extra runtime dependencies.
+extended regex, full-path matching, type/size/mtime/permission filters, ignore
+rules, symlink-directory following, limits, JSON, and NUL-delimited output —
+still with no extra runtime dependencies.
 
 ## Build & install
 
@@ -42,6 +43,13 @@ atfind -t f -t d '*.log'   # filter by type: f d l p s c b a (or f,d)
 atfind -E '*.cache*' '*.c' # exclude by basename glob (repeatable)
 atfind -E '*/node_modules/*' '*.js'  # a '/' makes the exclude match the full path
 atfind -d 2 '*.desktop'    # max depth 2 (root children are depth 1)
+atfind -t f --size +10M '*.log'      # size filter (walk; +N larger, -N smaller, N exact)
+atfind -t f --mtime -1d '*.c'        # newer than a day (+N = older, bare N = days)
+atfind -t f --perm -111 '*.sh'       # executable (MODE exact, -MODE all, /MODE any)
+atfind --ignore '*.c'      # respect .gitignore/.ignore/.fdignore + skip dotfiles
+atfind --ignore --hidden '*.c'       # include dotfiles while honoring ignore rules
+atfind -L '*.c'            # follow symlinked directories (loop-safe)
+atfind --no-ignore '*.c'   # override ignore rules (or an --ignore index)
 atfind -l 1 '*.desktop'    # stop after N matches (0 = unlimited)
 atfind --count '*.c'       # number of matches
 atfind --json '*.desktop'  # JSON array of paths
@@ -64,12 +72,23 @@ and `-t` filters by the type already stored in the index (`f` file, `d` dir,
 be combined with `--regex` or `--path`. `--exclude GLOB` drops matches (basename
 glob, or full-path when the pattern contains `/`, repeatable up to 64) and
 `--maxdepth N` stops descending below depth N (root children are depth 1).
-Missing or corrupt index falls back to a bounded direct walk; header bounds and
-every string/name access are checked.
+`--size`, `--mtime` and `--perm` filter by filesystem metadata and therefore
+walk the tree directly (they can't be answered from the index). `--ignore`
+reads `.gitignore`/`.ignore`/`.fdignore` files per directory (supporting
+negation, anchored patterns, `**`, and directory-only patterns) and skips
+dotfiles unless `--hidden` is given; ignored directories are not descended.
+`-L/--follow` traverses symlinked directories using an ancestor dev/ino chain
+to cut loops and record them as links. Building an index with `--ignore` or
+`--follow` records the flag in the index header so later queries, walks and
+`--refresh` preserve it; metadata-filter queries adopt an index's ignore/follow
+filters when walking. Missing or corrupt index falls back to a bounded direct
+walk; header bounds and every string/name access are checked.
 
 ## Safety & performance
 
-- `getdents64` only; one `stat` per directory, never per file.
+- `getdents64` only; default traversal uses directory metadata and `d_type`, and
+  only stats a directory when needed. Per-entry `fstatat` is done only when a
+  metadata filter, `--follow`, or an unknown `d_type` requires it.
 - Atomic swap (`tmp` → `fsync` → `rename`); old index stays valid on failure.
 - Bounded reads on mmap; truncated/corrupt index is rejected and ignored.
 - v4 integrity checksums: the header stores 64-bit checksums for the root path,
@@ -148,8 +167,14 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for measured comparisons against
   every unique name (and for `--path`, every full path) is evaluated; on `/usr`
   warm they take ~50–60 ms and ~600 ms respectively versus ~13–22 ms for plain
   basename queries. Type filters are essentially free.
-- No size, mtime, permission or content filters, and symlinked directories are
-  not traversed (entries themselves are indexed and filterable by type).
+- Metadata filters (`--size`, `--mtime`, `--perm`) are direct-walk only, so they
+  cost a filesystem scan rather than an index lookup. There is still no file
+  content search. Ignore rules cover per-directory `.gitignore`/`.ignore`/
+  `.fdignore` only (not global excludes or `.git/info/exclude`), and
+  `--follow` uses ancestor-chain loop detection so the same target reachable by
+  multiple non-nested symlinks can be listed under each alias.
+- Indexes built with `--ignore` or `--follow` are rebuilt fully on `--refresh`
+  (preserving those filters) instead of using the incremental sidecar.
 - Index is a snapshot. Run `--refresh` manually, from a shell hook, or enable
   the optional systemd user timer with `make install-timer`: it runs
   `atfind --refresh --quiet` at idle I/O priority after 2 minutes and every

@@ -237,3 +237,37 @@ the header and +8 B per block (+8,472 B home, +3,448 B `/usr`).
 - Full suite passes under normal, ASan+UBSan (`-fsanitize=address,undefined`)
   builds; a 4 MB `RLIMIT_AS` probe fails cleanly with no partial index.
 
+
+## v0.7.0 filter/ignore/follow pass
+
+- New metadata filters (`--size`, `--mtime`, `--perm`) use the bounded direct
+  walk only; parsing rejects bad syntax and overflow, permission masks are
+  capped to octal `07777`, and time arithmetic is checked. The index format
+  stays v4; metadata filters never claim to be answered from indexed data.
+- New opt-in ignore engine (`--ignore`, `--no-ignore`, `--hidden`):
+  per-directory `.gitignore`/`.ignore`/`.fdignore` files are opened with
+  `O_NOFOLLOW`, only regular files are read, reads are capped at 64 KiB per
+  directory, rules are capped at 4096 per directory and 4096 bytes per pattern,
+  and glob path matching has fixed segment limits. Ignored directories are not
+  descended; nested rules inherit and negate in order.
+- New opt-in symlink-directory following (`-L/--follow`):
+  - Cycle protection uses an ancestor `(dev, ino)` chain (not global inode
+    dedup, so distinct non-nested aliases remain listable); loops or
+    unresolvable targets are recorded as symlinks.
+  - The chain arena is capped at 1,000,000 followed directories, depth is
+    bounded by `AF_MAX_DEPTH` (1024), and paths by `AF_MAX_PATH` (65536).
+  - Metadata/ignore checks use `fstatat` only when required; normal traversal
+    keeps `d_type` fast path and only stats directories.
+- Build-time `--ignore` / `--follow` are recorded in two reserved format-v4
+  header bits (`AF_F_IGNORE=256`, `AF_F_FOLLOW=512`) and the sidecar flag bit;
+  unset flags leave v4 indexes byte-compatible. Queries adopt index build flags
+  when a direct walk is required, and `--refresh` preserves those flags while
+  rebuilding fully (incremental sidecar does not model ignore/follow contexts).
+- Sidecar metadata load/write validates the new flag bit alongside zstd and
+  still checks payload checksum, index size, generation, root and mtime.
+- `tests/test_atfind.py` adds coverage for size/mtime/perm filters (including
+  invalid specs), ignore rules/negation/hidden toggle, `--no-ignore`, ignore
+  index build/query/refresh, follow loop cutting and alias output, follow index
+  build/filter/refresh, and combined follow+ignore behavior. Full suite passes
+  under normal and ASan+UBSan builds (low-memory RLIMIT_AS skipped for sanitizer
+  builds as before).

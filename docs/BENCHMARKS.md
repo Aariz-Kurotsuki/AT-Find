@@ -231,3 +231,14 @@ evaluate every unique name or full path respectively.
   (allocator/page noise dominates at that size). On-disk index bytes are
   byte-identical to 0.6.0 for the same input (format v4 unchanged).
 
+
+## v0.7.0 feature pass
+
+No new comparative wall-time claims: `--size`, `--mtime` and `--perm` are
+explicitly direct-walk features because the v4 index stores names/types only,
+so their cost is a filesystem scan rather than an indexed lookup. Normal
+indexed queries remain on the same v4 layout and query paths. `--ignore` and
+`--follow` are opt-in at build time; default indexes and query performance are
+unchanged. Functional parity for the new features is covered by
+`tests/test_atfind.py` (`make check`), including ignored index refresh
+preserving filters and loop-safe follow output.

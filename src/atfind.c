@@ -48,8 +48,11 @@
 #define AF_F_ZSTD_OCC   4u
 #define AF_F_ZSTD_NAMES 8u
 #define AF_F_ZSTD_ALL   15u
+#define AF_F_IGNORE     256u   /* index built with --ignore (reserved bit, v4 compatible) */
+#define AF_F_FOLLOW     512u   /* index built with --follow */
 
 static const char *profile_name(uint32_t flags) {
+    flags &= AF_F_ZSTD_ALL;
     if (flags == 0) return "fast";
     if (flags == AF_F_ZSTD_ALL) return "compact";
     if (flags == (AF_F_ZSTD_DIRS | AF_F_ZSTD_OCC)) return "hybrid";
@@ -99,6 +102,7 @@ typedef struct __attribute__((packed)) {
 #define AF_META_MAGIC "ATLSFM02"
 #define AF_META_VERSION 2u
 #define AF_META_F_ZSTD 1u
+#define AF_META_F_IGNORE 2u
 #define AF_META_INVALID_SEC INT64_MIN
 #define AF_META_IGNORED_SEC (INT64_MIN + 1)
 
@@ -182,6 +186,11 @@ static int zstd_decompress_checked(AfIndex *ix, const uint8_t *src, size_t slen,
 static int af_verbose = 1;
 enum { PROFILE_FAST = 0, PROFILE_HYBRID = 1, PROFILE_COMPACT = 2 };
 static int g_profile = PROFILE_HYBRID;
+static int g_ignore_files = 0;   /* --ignore: respect .gitignore/.ignore/.fdignore + hide dotfiles */
+static int g_include_hidden = 0; /* --hidden: with --ignore, include dotfiles */
+static int g_follow_links = 0;   /* --follow: traverse symlinked directories */
+static int g_ignore_explicit = 0; /* --ignore / --no-ignore given on CLI */
+static int g_follow_explicit = 0; /* --follow given on CLI */
 
 static void *xrealloc(void *p, size_t n) {
     void *q = realloc(p, n);
@@ -354,6 +363,13 @@ typedef struct {
     int has_path_excl;
     int has_maxdepth;
     uint32_t maxdepth;
+    /* metadata filters (require a direct walk) */
+    int has_size, size_op;      /* -1: <, 0: ==, 1: > */
+    uint64_t size_val;
+    int has_mtime, mtime_op;    /* 1: older than (age >), -1: newer than (age <) */
+    int64_t mtime_age;
+    int has_perm, perm_op;      /* 0: exact, 1: all bits (-), 2: any bit (/) */
+    uint32_t perm_mode;
 } Matcher;
 
 static int matcher_init(Matcher *m, const char *pat, int icase, int exact, int regex, int path) {
@@ -740,9 +756,9 @@ static int index_open(const char *path, AfIndex *ix) {
     if (!in_bounds(h->root_off, h->root_len, sz)) ok = 0;
     if (h->root_len == 0 || h->root_len > AF_MAX_PATH) ok = 0;
     uint32_t flags = (uint32_t)h->reserved;
-    if (flags & ~AF_F_ZSTD_ALL) ok = 0;
+    if (flags & ~(AF_F_ZSTD_ALL | AF_F_IGNORE | AF_F_FOLLOW)) ok = 0;
 #ifndef HAVE_ZSTD
-    if (flags != 0) ok = 0;
+    if (flags & AF_F_ZSTD_ALL) ok = 0;
 #endif
     int zd = (flags & AF_F_ZSTD_DIRS) != 0;
     int zo = (flags & AF_F_ZSTD_OFFS) != 0;
@@ -1323,7 +1339,414 @@ static int query_index(const char *index_path, const Matcher *m, Emit *e) {
     return rc;
 }
 
-/* ---------- direct walk fallback (no index) ---------- */
+static int join_path(const char *a, const char *b, char **out);
+
+/* ---------- metadata filters, ignore rules, symlink-loop guard ---------- */
+
+static int parse_size_filter(const char *spec, int *op, uint64_t *val) {
+    if (!spec || !*spec) return 0;
+    const char *p = spec;
+    int o = 0;
+    if (*p == '+') { o = 1; p++; }
+    else if (*p == '-') { o = -1; p++; }
+    if (*p < '0' || *p > '9') return 0;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long n = strtoull(p, &end, 10);
+    if (errno != 0 || end == p) return 0;
+    uint64_t mult = 1;
+    if (*end) {
+        if (end[1]) return 0;
+        switch (*end) {
+            case 'c': case 'b': mult = 1; break;
+            case 'k': case 'K': mult = 1024ULL; break;
+            case 'm': case 'M': mult = 1024ULL * 1024ULL; break;
+            case 'g': case 'G': mult = 1024ULL * 1024ULL * 1024ULL; break;
+            case 't': case 'T': mult = 1024ULL * 1024ULL * 1024ULL * 1024ULL; break;
+            default: return 0;
+        }
+    }
+    if ((uint64_t)n > UINT64_MAX / mult) return 0;
+    *op = o;
+    *val = (uint64_t)n * mult;
+    return 1;
+}
+
+static int parse_mtime_filter(const char *spec, int *op, int64_t *secs) {
+    if (!spec || !*spec) return 0;
+    const char *p = spec;
+    int o = 1; /* bare N means older than N units */
+    if (*p == '+') { o = 1; p++; }
+    else if (*p == '-') { o = -1; p++; }
+    if (*p < '0' || *p > '9') return 0;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long n = strtoull(p, &end, 10);
+    if (errno != 0 || end == p) return 0;
+    uint64_t mult = 86400ULL; /* bare number = days, find-like */
+    if (*end) {
+        if (end[1]) return 0;
+        switch (*end) {
+            case 's': mult = 1; break;
+            case 'm': mult = 60; break;
+            case 'h': mult = 3600; break;
+            case 'd': mult = 86400; break;
+            case 'w': mult = 604800; break;
+            default: return 0;
+        }
+    }
+    if (n > (unsigned long long)(INT64_MAX / (int64_t)mult)) return 0;
+    *op = o;
+    *secs = (int64_t)n * (int64_t)mult;
+    return 1;
+}
+
+static int parse_perm_filter(const char *spec, int *op, uint32_t *mode) {
+    if (!spec || !*spec) return 0;
+    const char *p = spec;
+    int o = 0;
+    if (*p == '-') { o = 1; p++; }
+    else if (*p == '/') { o = 2; p++; }
+    if (!*p) return 0;
+    uint32_t v = 0;
+    for (; *p; p++) {
+        if (*p < '0' || *p > '7') return 0;
+        v = (v << 3) | (uint32_t)(*p - '0');
+        if (v > 07777u) return 0;
+    }
+    *op = o;
+    *mode = v;
+    return 1;
+}
+
+static int matcher_has_meta(const Matcher *m) {
+    return m->has_size || m->has_mtime || m->has_perm;
+}
+
+static int matcher_meta_ok(const Matcher *m, const struct stat *st, time_t now) {
+    if (m->has_size) {
+        int64_t sz = (int64_t)st->st_size;
+        if (sz < 0) return 0;
+        uint64_t usz = (uint64_t)sz;
+        if (m->size_op > 0) { if (usz <= m->size_val) return 0; }
+        else if (m->size_op < 0) { if (usz >= m->size_val) return 0; }
+        else if (usz != m->size_val) return 0;
+    }
+    if (m->has_mtime) {
+        int64_t age = (int64_t)now - (int64_t)st->st_mtime;
+        if (m->mtime_op > 0) { if (!(age > m->mtime_age)) return 0; }
+        else { if (!(age < m->mtime_age)) return 0; }
+    }
+    if (m->has_perm) {
+        uint32_t p = (uint32_t)(st->st_mode & 07777);
+        if (m->perm_op == 0) { if (p != m->perm_mode) return 0; }
+        else if (m->perm_op == 1) { if ((p & m->perm_mode) != m->perm_mode) return 0; }
+        else { if ((p & m->perm_mode) == 0) return 0; }
+    }
+    return 1;
+}
+
+static unsigned char dtype_from_mode(mode_t mode) {
+    if (S_ISDIR(mode)) return DT_DIR;
+    if (S_ISLNK(mode)) return DT_LNK;
+    if (S_ISREG(mode)) return DT_REG;
+    if (S_ISFIFO(mode)) return DT_FIFO;
+    if (S_ISSOCK(mode)) return DT_SOCK;
+    if (S_ISCHR(mode)) return DT_CHR;
+    if (S_ISBLK(mode)) return DT_BLK;
+    return DT_UNKNOWN;
+}
+
+/* Ignore rules (opt-in with --ignore): .gitignore/.ignore/.fdignore per dir. */
+typedef struct {
+    char *pat;
+    uint32_t len;
+    uint8_t negate, dir_only, anchored;
+} IgnoreRule;
+
+typedef struct IgnoreFrame {
+    struct IgnoreFrame *parent;
+    char *base;
+    size_t baselen;
+    IgnoreRule *rules;
+    size_t nrules, cap_rules;
+} IgnoreFrame;
+
+typedef struct {
+    IgnoreFrame **frames;
+    size_t nframes, cap;
+} IgnoreArena;
+
+static void ignore_rule_free(IgnoreFrame *f) {
+    if (!f) return;
+    for (size_t i = 0; i < f->nrules; i++) free(f->rules[i].pat);
+    free(f->rules);
+    free(f->base);
+    free(f);
+}
+
+static void ignore_arena_free(IgnoreArena *ia) {
+    if (!ia) return;
+    for (size_t i = 0; i < ia->nframes; i++) ignore_rule_free(ia->frames[i]);
+    free(ia->frames);
+    ia->frames = NULL;
+    ia->nframes = ia->cap = 0;
+}
+
+static int ignore_arena_add(IgnoreArena *ia, IgnoreFrame *f) {
+    if (ia->nframes == ia->cap) {
+        size_t ncap = ia->cap ? ia->cap * 2 : 8;
+        IgnoreFrame **nf = realloc(ia->frames, ncap * sizeof(*nf));
+        if (!nf) return 0;
+        ia->frames = nf;
+        ia->cap = ncap;
+    }
+    ia->frames[ia->nframes++] = f;
+    return 1;
+}
+
+static int ignore_rule_add(IgnoreFrame *f, const char *pat, size_t len,
+                           int negate, int dir_only, int anchored) {
+    if (len == 0 || len > 4096) return 1;
+    if (f->nrules >= 4096) return 1; /* safety cap per directory */
+    if (f->nrules == f->cap_rules) {
+        size_t ncap = f->cap_rules ? f->cap_rules * 2 : 8;
+        IgnoreRule *nr = realloc(f->rules, ncap * sizeof(*nr));
+        if (!nr) return 0;
+        f->rules = nr;
+        f->cap_rules = ncap;
+    }
+    char *cp = malloc(len + 1);
+    if (!cp) return 0;
+    memcpy(cp, pat, len);
+    cp[len] = 0;
+    IgnoreRule *r = &f->rules[f->nrules++];
+    r->pat = cp;
+    r->len = (uint32_t)len;
+    r->negate = (uint8_t)(negate != 0);
+    r->dir_only = (uint8_t)(dir_only != 0);
+    r->anchored = (uint8_t)(anchored != 0);
+    return 1;
+}
+
+static int ignore_read_file(IgnoreFrame *f, const char *dir, const char *fname,
+                            size_t *budget) {
+    if (*budget == 0) return 1;
+    char *path = NULL;
+    if (!join_path(dir, fname, &path)) return 1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    free(path);
+    if (fd < 0) return 1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return 1; }
+    size_t cap = *budget;
+    if (st.st_size > 0 && (uint64_t)st.st_size < cap) cap = (size_t)st.st_size;
+    char *data = malloc(cap + 1);
+    if (!data) { close(fd); return 1; }
+    size_t len = 0;
+    while (len < cap) {
+        ssize_t r = read(fd, data + len, cap - len);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;
+        len += (size_t)r;
+    }
+    close(fd);
+    data[len] = 0;
+    *budget -= len;
+    size_t pos = 0;
+    while (pos < len) {
+        size_t end = pos;
+        while (end < len && data[end] != '\n') end++;
+        size_t ll = end - pos;
+        char *line = data + pos;
+        if (ll && line[ll - 1] == '\r') ll--;
+        while (ll && (line[ll - 1] == ' ' || line[ll - 1] == '\t')) ll--;
+        if (ll && line[0] != '#') {
+            int neg = 0, dironly = 0, anchored = 0;
+            if (line[0] == '!') { neg = 1; line++; ll--; }
+            else if (ll >= 2 && line[0] == '\\' &&
+                     (line[1] == '!' || line[1] == '#' || line[1] == ' ')) {
+                line++; ll--;
+            }
+            while (ll && line[ll - 1] == ' ' && ll >= 2 && line[ll - 2] != '\\') ll--;
+            if (ll && line[ll - 1] == '/') { dironly = 1; ll--; }
+            if (ll && line[0] == '/') { anchored = 1; line++; ll--; }
+            else if (memchr(line, '/', ll)) anchored = 1;
+            if (ll > 0 && !ignore_rule_add(f, line, ll, neg, dironly, anchored)) {
+                free(data);
+                return 0;
+            }
+        }
+        pos = end + 1;
+    }
+    free(data);
+    return 1;
+}
+
+static IgnoreFrame *ignore_load_dir(IgnoreArena *ia, IgnoreFrame *parent,
+                                    const char *dir) {
+    if (!ia) return parent;
+    char *base = strdup(dir);
+    if (!base) return parent;
+    IgnoreFrame *f = calloc(1, sizeof *f);
+    if (!f) { free(base); return parent; }
+    f->parent = parent;
+    f->base = base;
+    f->baselen = strlen(base);
+    size_t budget = 64 * 1024;
+    if (!ignore_read_file(f, dir, ".gitignore", &budget) ||
+        !ignore_read_file(f, dir, ".ignore", &budget) ||
+        !ignore_read_file(f, dir, ".fdignore", &budget)) {
+        ignore_rule_free(f);
+        return parent;
+    }
+    if (f->nrules == 0) {
+        ignore_rule_free(f);
+        return parent;
+    }
+    if (!ignore_arena_add(ia, f)) {
+        ignore_rule_free(f);
+        return parent;
+    }
+    return f;
+}
+
+typedef struct {
+    const char *p;
+    size_t l;
+} IgnSeg;
+
+static int git_path_match(const char *pat, size_t pl, const char *path, size_t sl) {
+    IgnSeg ps[256];
+    size_t pn = 0;
+    size_t i = 0;
+    while (i < pl) {
+        while (i < pl && pat[i] == '/') i++;
+        size_t st = i;
+        while (i < pl && pat[i] != '/') i++;
+        if (i > st) {
+            if (pn >= 256) return 0;
+            ps[pn].p = pat + st;
+            ps[pn].l = i - st;
+            pn++;
+        }
+    }
+    const char *sp[512];
+    size_t slens[512];
+    size_t sn = 0;
+    i = 0;
+    while (i < sl) {
+        while (i < sl && path[i] == '/') i++;
+        size_t st = i;
+        while (i < sl && path[i] != '/') i++;
+        if (i > st) {
+            if (sn >= 512) return 0;
+            sp[sn] = path + st;
+            slens[sn] = i - st;
+            sn++;
+        }
+    }
+    uint8_t prev[513], cur[513];
+    for (size_t j = 0; j <= sn; j++) prev[j] = (uint8_t)(j == 0);
+    for (size_t k = 0; k < pn; k++) {
+        int globstar = (ps[k].l == 2 && ps[k].p[0] == '*' && ps[k].p[1] == '*');
+        if (globstar) {
+            cur[0] = prev[0];
+            for (size_t j = 1; j <= sn; j++)
+                cur[j] = (uint8_t)(prev[j] || cur[j - 1]);
+        } else {
+            cur[0] = 0;
+            for (size_t j = 1; j <= sn; j++) {
+                int m = prev[j - 1] &&
+                        glob_match(ps[k].p, ps[k].l, sp[j - 1], slens[j - 1], 0);
+                cur[j] = (uint8_t)(m != 0);
+            }
+        }
+        memcpy(prev, cur, sn + 1);
+    }
+    return prev[sn] != 0;
+}
+
+static int ignore_is_ignored(IgnoreFrame *frame, const char *fullpath,
+                             const char *name, size_t nlen, int is_dir) {
+    if (!frame) return 0;
+    size_t nf = 0;
+    for (IgnoreFrame *f = frame; f; f = f->parent) nf++;
+    if (nf == 0 || nf > 4096) return 0;
+    IgnoreFrame **fs = malloc(nf * sizeof *fs);
+    if (!fs) return 0;
+    size_t k = 0;
+    for (IgnoreFrame *f = frame; f && k < nf; f = f->parent) fs[k++] = f;
+    int ignored = 0;
+    size_t flen = strlen(fullpath);
+    for (size_t idx = nf; idx > 0; idx--) {
+        IgnoreFrame *f = fs[idx - 1];
+        size_t bl = f->baselen;
+        if (bl > flen) continue;
+        if (memcmp(fullpath, f->base, bl) != 0) continue;
+        if (bl != 1 || f->base[0] != '/') {
+            if (bl < flen && fullpath[bl] != '/') continue;
+            if (bl == flen) continue;
+        }
+        const char *rel = fullpath + bl;
+        if (*rel == '/') rel++;
+        size_t rlen = strlen(rel);
+        for (size_t ri = 0; ri < f->nrules; ri++) {
+            const IgnoreRule *r = &f->rules[ri];
+            if (r->dir_only && !is_dir) continue;
+            int m;
+            if (r->anchored) m = git_path_match(r->pat, r->len, rel, rlen);
+            else m = glob_match(r->pat, r->len, name, nlen, 0);
+            if (m) ignored = !r->negate;
+        }
+    }
+    free(fs);
+    return ignored;
+}
+
+/* Ancestor chain (dev, ino) used with --follow to detect symlink loops. */
+typedef struct DirChain {
+    struct DirChain *parent;
+    uint64_t dev, ino;
+} DirChain;
+
+typedef struct {
+    DirChain **nodes;
+    size_t n, cap;
+} ChainArena;
+
+static void chain_arena_free(ChainArena *ca) {
+    if (!ca) return;
+    for (size_t i = 0; i < ca->n; i++) free(ca->nodes[i]);
+    free(ca->nodes);
+    ca->nodes = NULL;
+    ca->n = ca->cap = 0;
+}
+
+static DirChain *chain_push(ChainArena *ca, DirChain *parent,
+                            uint64_t dev, uint64_t ino) {
+    if (ca->n >= 1000000) return NULL; /* safety cap on followed directories */
+    if (ca->n == ca->cap) {
+        size_t ncap = ca->cap ? ca->cap * 2 : 64;
+        DirChain **nn = realloc(ca->nodes, ncap * sizeof(*nn));
+        if (!nn) return NULL;
+        ca->nodes = nn;
+        ca->cap = ncap;
+    }
+    DirChain *c = malloc(sizeof *c);
+    if (!c) return NULL;
+    c->parent = parent;
+    c->dev = dev;
+    c->ino = ino;
+    ca->nodes[ca->n++] = c;
+    return c;
+}
+
+static int chain_contains(const DirChain *c, uint64_t dev, uint64_t ino) {
+    for (; c; c = c->parent)
+        if (c->dev == dev && c->ino == ino) return 1;
+    return 0;
+}
 
 struct af_dirent64 {
     uint64_t d_ino;
@@ -1336,6 +1759,8 @@ struct af_dirent64 {
 typedef struct {
     char *path;
     uint32_t depth;
+    IgnoreFrame *ignore;
+    DirChain *chain;
 } WalkTask;
 
 static int join_path(const char *a, const char *b, char **out) {
@@ -1379,22 +1804,41 @@ static int direct_walk(const char *root, const Matcher *m, Emit *e) {
     char *resolved = realpath(root, NULL);
     char *root_copy = resolved ? resolved : strdup(root);
     if (!root_copy) return 1;
+    IgnoreArena ig_arena;
+    memset(&ig_arena, 0, sizeof ig_arena);
+    ChainArena chains;
+    memset(&chains, 0, sizeof chains);
+    DirChain *root_chain = NULL;
+    if (g_follow_links) {
+        root_chain = chain_push(&chains, NULL, (uint64_t)rst.st_dev, (uint64_t)rst.st_ino);
+        if (!root_chain) { free(root_copy); chain_arena_free(&chains); return 1; }
+    }
     WalkTask *stack = xrealloc(NULL, sizeof *stack);
-    if (!stack) { free(root_copy); return 1; }
+    if (!stack) { free(root_copy); chain_arena_free(&chains); return 1; }
     size_t nstack = 1, cap = 1;
     stack[0].path = root_copy;
     stack[0].depth = 0;
+    stack[0].ignore = NULL;
+    stack[0].chain = root_chain;
     char *buf = malloc(65536);
-    if (!buf) { free(root_copy); free(stack); return 1; }
+    if (!buf) {
+        free(root_copy); free(stack); chain_arena_free(&chains);
+        return 1;
+    }
     int rc = 0;
     e->first = 1;
     e->count = 0;
     e->done = 0;
     if (e->json && !e->count_only) putchar('[');
+    time_t now = time(NULL);
 
     while (nstack > 0 && rc == 0 && !e->done) {
         WalkTask task = stack[--nstack];
-        int fd = open(task.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        IgnoreFrame *frame = task.ignore;
+        if (g_ignore_files)
+            frame = ignore_load_dir(&ig_arena, task.ignore, task.path);
+        int fd = open(task.path, O_RDONLY | O_DIRECTORY |
+                      (g_follow_links ? 0 : O_NOFOLLOW) | O_CLOEXEC);
         if (fd < 0) { free(task.path); continue; }
         struct stat dst;
         if (fstat(fd, &dst) != 0 || dst.st_dev != root_dev) {
@@ -1418,58 +1862,120 @@ static int direct_walk(const char *root, const Matcher *m, Emit *e) {
                 if (nlen < maxn && nlen > 0 && !(nlen == 1 && de->d_name[0] == '.') &&
                     !(nlen == 2 && de->d_name[0] == '.' && de->d_name[1] == '.')) {
                     unsigned char type = de->d_type;
-                    if (type == DT_UNKNOWN) {
-                        struct stat est;
-                        if (fstatat(fd, de->d_name, &est, AT_SYMLINK_NOFOLLOW) == 0)
-                            type = S_ISDIR(est.st_mode) ? DT_DIR : S_ISLNK(est.st_mode) ? DT_LNK : DT_REG;
-                        else
-                            type = DT_REG;
+                    struct stat est;
+                    int have_stat = 0;
+                    int need_stat = matcher_has_meta(m) || g_follow_links || type == DT_UNKNOWN;
+                    if (need_stat) {
+                        int stflags = g_follow_links ? 0 : AT_SYMLINK_NOFOLLOW;
+                        if (fstatat(fd, de->d_name, &est, stflags) == 0) {
+                            have_stat = 1;
+                            if (type == DT_UNKNOWN || g_follow_links)
+                                type = dtype_from_mode(est.st_mode);
+                        } else if (g_follow_links &&
+                                   fstatat(fd, de->d_name, &est, AT_SYMLINK_NOFOLLOW) == 0) {
+                            have_stat = 1;
+                            type = dtype_from_mode(est.st_mode);
+                        }
+                        if (type == DT_UNKNOWN) type = DT_REG;
                     }
                     uint32_t entry_depth = task.depth + 1;
                     int depth_ok = !m->has_maxdepth || entry_depth <= m->maxdepth;
-                    int name_ex = matcher_excluded_name(m, de->d_name, nlen);
-                    if (!name_ex && depth_ok && matcher_type_ok(m, type)) {
-                        char *full = NULL;
-                        int need_full = m->path || m->has_path_excl || !e->count_only;
-                        const char *subject = de->d_name;
-                        size_t slen = nlen;
-                        if (need_full) {
-                            if (!join_path(task.path, de->d_name, &full)) {
-                                rc = 1;
-                            } else if (m->path) {
+                    int need_full = m->path || m->has_path_excl ||
+                                    !e->count_only || g_ignore_files;
+                    char *full = NULL;
+                    if (need_full) {
+                        if (!join_path(task.path, de->d_name, &full)) {
+                            rc = 1;
+                            pos = n;
+                            break;
+                        }
+                    }
+                    int hidden_skip = g_ignore_files && !g_include_hidden &&
+                                      de->d_name[0] == '.';
+                    int ig_skip = 0;
+                    if (!hidden_skip && frame && full &&
+                        ignore_is_ignored(frame, full, de->d_name, nlen,
+                                          type == DT_DIR))
+                        ig_skip = 1;
+                    if (!hidden_skip && !ig_skip && depth_ok &&
+                        matcher_type_ok(m, type)) {
+                        int meta_ok = 1;
+                        if (matcher_has_meta(m)) {
+                            meta_ok = have_stat && matcher_meta_ok(m, &est, now);
+                        }
+                        if (meta_ok && !matcher_excluded_name(m, de->d_name, nlen)) {
+                            const char *subject = de->d_name;
+                            size_t slen = nlen;
+                            if (m->path && full) {
                                 subject = full;
                                 slen = strlen(full);
                             }
-                        }
-                        if (rc == 0 && matcher_matches(m, subject, slen)) {
-                            int ok = 1;
-                            if (m->has_path_excl && full &&
-                                matcher_excluded_path(m, full, strlen(full)))
-                                ok = 0;
-                            if (ok) {
-                                e->count++;
-                                if (!e->count_only) emit_path(e, full);
-                                if (e->limit && e->count >= e->limit) e->done = 1;
+                            if (matcher_matches(m, subject, slen)) {
+                                int ok = 1;
+                                if (m->has_path_excl && full &&
+                                    matcher_excluded_path(m, full, strlen(full)))
+                                    ok = 0;
+                                if (ok) {
+                                    e->count++;
+                                    if (!e->count_only) emit_path(e, full);
+                                    if (e->limit && e->count >= e->limit) e->done = 1;
+                                }
                             }
                         }
-                        free(full);
-                        if (rc || e->done) break;
                     }
-                    if (type == DT_DIR &&
+                    if (!e->done && !hidden_skip && !ig_skip && type == DT_DIR &&
+                        entry_depth < AF_MAX_DEPTH &&
                         !(m->has_maxdepth && entry_depth >= m->maxdepth)) {
-                        char *child = NULL;
-                        if (join_path(task.path, de->d_name, &child)) {
-                            if (nstack == cap) {
-                                size_t ncap = cap ? cap * 2 : 16;
-                                WalkTask *ns = xrealloc(stack, ncap * sizeof *stack);
-                                if (!ns) { free(child); rc = 1; break; }
-                                stack = ns; cap = ncap;
+                        int do_push = 1;
+                        DirChain *child_chain = task.chain;
+                        if (g_follow_links) {
+                            if (!have_stat &&
+                                fstatat(fd, de->d_name, &est, 0) == 0)
+                                have_stat = 1;
+                            if (!have_stat) {
+                                do_push = 0;
+                            } else if (chain_contains(task.chain, (uint64_t)est.st_dev,
+                                                      (uint64_t)est.st_ino)) {
+                                do_push = 0;
+                            } else {
+                                child_chain = chain_push(&chains, task.chain,
+                                                         (uint64_t)est.st_dev,
+                                                         (uint64_t)est.st_ino);
+                                if (!child_chain) rc = 1;
                             }
-                            stack[nstack].path = child;
-                            stack[nstack].depth = entry_depth;
-                            nstack++;
+                        }
+                        if (rc == 0 && do_push) {
+                            char *child = full;
+                            full = NULL;
+                            if (!child) {
+                                if (!join_path(task.path, de->d_name, &child))
+                                    rc = 1;
+                            }
+                            if (child && strlen(child) > AF_MAX_PATH) {
+                                free(child);
+                                child = NULL;
+                            }
+                            if (rc == 0 && child) {
+                                if (nstack == cap) {
+                                    size_t ncap = cap ? cap * 2 : 16;
+                                    WalkTask *ns = xrealloc(stack, ncap * sizeof *stack);
+                                    if (!ns) { free(child); rc = 1; }
+                                    else { stack = ns; cap = ncap; }
+                                }
+                                if (rc == 0) {
+                                    stack[nstack].path = child;
+                                    stack[nstack].depth = entry_depth;
+                                    stack[nstack].ignore = frame;
+                                    stack[nstack].chain = child_chain;
+                                    nstack++;
+                                }
+                            } else if (child) {
+                                free(child);
+                            }
                         }
                     }
+                    free(full);
+                    if (rc || e->done) break;
                 }
                 pos += de->d_reclen;
             }
@@ -1481,6 +1987,8 @@ static int direct_walk(const char *root, const Matcher *m, Emit *e) {
     while (nstack > 0) free(stack[--nstack].path);
     free(stack);
     free(buf);
+    ignore_arena_free(&ig_arena);
+    chain_arena_free(&chains);
     if (rc == 0) {
         if (e->json && !e->count_only) {
             if (!e->first) putchar('\n');
@@ -1610,7 +2118,8 @@ static AfDirMeta *meta_load(const char *index_path, AfIndex *ix) {
     AfMetaHeader mh;
     ssize_t got = pread(fd, &mh, sizeof mh, 0);
     if (got != (ssize_t)sizeof mh || memcmp(mh.magic, AF_META_MAGIC, 8) != 0 ||
-        mh.version != AF_META_VERSION || (mh.flags & ~AF_META_F_ZSTD) != 0) {
+        mh.version != AF_META_VERSION ||
+        (mh.flags & ~(AF_META_F_ZSTD | AF_META_F_IGNORE)) != 0) {
         close(fd);
         return NULL;
     }
@@ -1639,7 +2148,7 @@ static AfDirMeta *meta_load(const char *index_path, AfIndex *ix) {
     if (plen64 > SIZE_MAX) { close(fd); return NULL; }
     size_t plen = (size_t)plen64;
     uint8_t *payload = NULL;
-    if (mh.flags == 0) {
+    if (!(mh.flags & AF_META_F_ZSTD)) {
         if (plen != rawlen) { close(fd); return NULL; }
         payload = malloc(rawlen);
         if (!payload) { close(fd); return NULL; }
@@ -1672,7 +2181,7 @@ static AfDirMeta *meta_load(const char *index_path, AfIndex *ix) {
         return NULL;
 #endif
     }
-    if (mh.flags == 0) {
+    if (!(mh.flags & AF_META_F_ZSTD)) {
         size_t off = 0;
         while (off < rawlen) {
             ssize_t r = pread(fd, payload + off, rawlen - off, (off_t)(sizeof(AfMetaHeader) + off));
@@ -1714,18 +2223,19 @@ static int meta_write(const char *index_path, const AfHeader *ih,
     mh.root_hash = name_hash(root, rl);
     uint8_t *payload = NULL;
     size_t plen = rawlen;
+    if ((uint32_t)ih->reserved & AF_F_IGNORE) mh.flags |= AF_META_F_IGNORE;
 #ifdef HAVE_ZSTD
     ByteBuf cb;
     memset(&cb, 0, sizeof cb);
     if (zstd_compress_to(metas, rawlen, &cb) && cb.data && cb.len > 0 && cb.len < rawlen) {
         payload = cb.data;
         plen = cb.len;
-        mh.flags = AF_META_F_ZSTD;
+        mh.flags |= AF_META_F_ZSTD;
     } else {
         free(cb.data);
     }
 #endif
-    if (!payload) { payload = (uint8_t *)metas; plen = rawlen; mh.flags = 0; }
+    if (!payload) { payload = (uint8_t *)metas; plen = rawlen; mh.flags &= ~AF_META_F_ZSTD; }
     mh.payload_chk = af_checksum64(payload, plen);
     int fd = open_tmp_file(mp, &tmp);
     int ok = 0;
@@ -1886,6 +2396,9 @@ static int add_occ(BuildState *bs, uint32_t dir_id, uint32_t name_id, uint8_t ty
 typedef struct {
     uint32_t dir_id;
     char *path;
+    uint32_t depth;
+    IgnoreFrame *ignore;
+    DirChain *chain;
 } BuildTask;
 
 typedef struct {
@@ -1893,7 +2406,8 @@ typedef struct {
     size_t n, cap;
 } TaskStack;
 
-static int task_push(TaskStack *st, uint32_t dir_id, char *path) {
+static int task_push(TaskStack *st, uint32_t dir_id, char *path,
+                     uint32_t depth, IgnoreFrame *ignore, DirChain *chain) {
     if (st->n == st->cap) {
         size_t ncap = st->cap ? st->cap * 2 : 32;
         BuildTask *nv = xrealloc(st->v, ncap * sizeof(*nv));
@@ -1902,6 +2416,9 @@ static int task_push(TaskStack *st, uint32_t dir_id, char *path) {
     }
     st->v[st->n].dir_id = dir_id;
     st->v[st->n].path = path;
+    st->v[st->n].depth = depth;
+    st->v[st->n].ignore = ignore;
+    st->v[st->n].chain = chain;
     st->n++;
     return 1;
 }
@@ -2009,7 +2526,7 @@ static void publish_status(const char *index_path, const AfHeader *h, uint64_t b
                       "{\"node\":\"atfind\",\"format\":%u,\"profile\":\"%s\",\"compressed\":%s,\"entries\":%" PRIu64
                       ",\"dirs\":%" PRIu64 ",\"names\":%" PRIu64 ",\"blocks\":%" PRIu64
                       ",\"index_bytes\":%" PRIu64 ",\"build_ms\":%" PRIu64 ",\"generation\":%" PRIu64 "}\n",
-                      AF_VERSION, profile_name((uint32_t)h->reserved), h->reserved ? "true" : "false",
+                      AF_VERSION, profile_name((uint32_t)h->reserved), (h->reserved & AF_F_ZSTD_ALL) ? "true" : "false",
                       h->entry_count, h->dir_count, h->name_count, h->block_count,
                       h->total_size, built_ms, h->generation);
     if (jn > 0 && (size_t)jn < sizeof json) {
@@ -2239,6 +2756,10 @@ static int try_incremental_refresh(const char *index_path, const char *root, siz
                                    uint64_t *old_dirs_out, uint32_t *flags_out) {
     AfIndex oldix;
     if (!index_open(index_path, &oldix)) return 0;
+    if (oldix.flags & (AF_F_IGNORE | AF_F_FOLLOW)) {
+        index_close(&oldix);
+        return 0;
+    }
     AfDirMeta *meta = meta_load(index_path, &oldix);
     if (!meta) { index_close(&oldix); return 0; }
     if (oldix.h->root_len != rl || memcmp(oldix.root, root, rl) != 0) {
@@ -2566,6 +3087,10 @@ static int build_index(const char *root_in, const char *index_path, int quiet,
     memset(&bs, 0, sizeof bs);
     TaskStack stack;
     memset(&stack, 0, sizeof stack);
+    IgnoreArena ig_arena;
+    memset(&ig_arena, 0, sizeof ig_arena);
+    ChainArena chains;
+    memset(&chains, 0, sizeof chains);
     int rc = 1;
     char *buf = NULL;
     uint32_t *order = NULL, *remap = NULL, *name_offsets = NULL, *cursor = NULL, *occ_arr = NULL;
@@ -2584,7 +3109,17 @@ static int build_index(const char *root_in, const char *index_path, int quiet,
     uint32_t forced_flags = 0;
     int have_forced_flags = 0;
 
+    /* Preserve build-time ignore/follow filters across plain --refresh (e.g. timer). */
     if (refresh_mode) {
+        AfIndex oldix;
+        if (index_open(index_path, &oldix)) {
+            if ((oldix.flags & AF_F_IGNORE) && !g_ignore_explicit) g_ignore_files = 1;
+            if ((oldix.flags & AF_F_FOLLOW) && !g_follow_explicit) g_follow_links = 1;
+            index_close(&oldix);
+        }
+    }
+
+    if (refresh_mode && !g_ignore_files && !g_follow_links) {
         int rr = try_incremental_refresh(index_path, root, rl, root_dev,
                                          skip_dev, skip_ino, skip_self, &bs,
                                          &skipped_unreadable, &reused_dirs, &old_dirs,
@@ -2622,7 +3157,15 @@ static int build_index(const char *root_in, const char *index_path, int quiet,
         uint32_t root_id = add_dir(&bs, AF_NONE, AF_NONE);
         if (root_id == AF_NONE) goto done;
         char *root_copy = strdup(root);
-        if (!root_copy || !task_push(&stack, root_id, root_copy)) { free(root_copy); goto done; }
+        DirChain *root_chain = NULL;
+        if (g_follow_links) {
+            root_chain = chain_push(&chains, NULL, (uint64_t)rst.st_dev, (uint64_t)rst.st_ino);
+            if (!root_chain) { free(root_copy); goto done; }
+        }
+        if (!root_copy || !task_push(&stack, root_id, root_copy, 0, NULL, root_chain)) {
+            free(root_copy);
+            goto done;
+        }
         buf = malloc(65536);
         if (!buf) goto done;
     }
@@ -2630,7 +3173,11 @@ static int build_index(const char *root_in, const char *index_path, int quiet,
     if (!incremental) while (stack.n > 0) {
         BuildTask task = stack.v[--stack.n];
         uint32_t dir_id = task.dir_id;
-        int fd = open(task.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        IgnoreFrame *frame = task.ignore;
+        if (g_ignore_files)
+            frame = ignore_load_dir(&ig_arena, task.ignore, task.path);
+        int fd = open(task.path, O_RDONLY | O_DIRECTORY |
+                      (g_follow_links ? 0 : O_NOFOLLOW) | O_CLOEXEC);
         if (fd < 0) {
             skipped_unreadable++;
             struct stat est;
@@ -2675,24 +3222,79 @@ static int build_index(const char *root_in, const char *index_path, int quiet,
                     (nlen == 2 && de->d_name[0] == '.' && de->d_name[1] == '.')) {
                     pos += de->d_reclen; continue;
                 }
+                if (g_ignore_files && !g_include_hidden && de->d_name[0] == '.') {
+                    pos += de->d_reclen; continue;
+                }
                 unsigned char type = de->d_type;
-                if (type == DT_UNKNOWN) {
-                    struct stat est;
-                    if (fstatat(fd, de->d_name, &est, AT_SYMLINK_NOFOLLOW) == 0)
-                        type = S_ISDIR(est.st_mode) ? DT_DIR : S_ISLNK(est.st_mode) ? DT_LNK : DT_REG;
-                    else
-                        type = DT_REG;
+                struct stat est;
+                int have_stat = 0;
+                int need_stat = g_follow_links || type == DT_UNKNOWN;
+                if (need_stat) {
+                    int stflags = g_follow_links ? 0 : AT_SYMLINK_NOFOLLOW;
+                    if (fstatat(fd, de->d_name, &est, stflags) == 0) {
+                        have_stat = 1;
+                        if (type == DT_UNKNOWN || g_follow_links)
+                            type = dtype_from_mode(est.st_mode);
+                    } else if (g_follow_links &&
+                               fstatat(fd, de->d_name, &est, AT_SYMLINK_NOFOLLOW) == 0) {
+                        have_stat = 1;
+                        type = dtype_from_mode(est.st_mode);
+                    }
+                    if (type == DT_UNKNOWN) type = DT_REG;
+                }
+                char *entry_path = NULL;
+                if (g_ignore_files || type == DT_DIR) {
+                    if (!join_path(task.path, de->d_name, &entry_path)) { ok = 0; break; }
+                    if (strlen(entry_path) > AF_MAX_PATH) {
+                        free(entry_path);
+                        pos += de->d_reclen;
+                        continue;
+                    }
+                }
+                if (g_ignore_files &&
+                    ignore_is_ignored(frame, entry_path, de->d_name, nlen,
+                                      type == DT_DIR)) {
+                    free(entry_path);
+                    pos += de->d_reclen;
+                    continue;
+                }
+                DirChain *child_chain = NULL;
+                if (type == DT_DIR && g_follow_links) {
+                    if (!have_stat && fstatat(fd, de->d_name, &est, 0) == 0)
+                        have_stat = 1;
+                    if (!have_stat ||
+                        chain_contains(task.chain, (uint64_t)est.st_dev,
+                                       (uint64_t)est.st_ino)) {
+                        type = DT_LNK; /* loop or unavailable target: record only */
+                    } else {
+                        child_chain = chain_push(&chains, task.chain,
+                                                 (uint64_t)est.st_dev,
+                                                 (uint64_t)est.st_ino);
+                        if (!child_chain) { free(entry_path); ok = 0; break; }
+                    }
                 }
                 uint32_t name_id = 0;
-                if (!find_or_add_name(&bs, de->d_name, nlen, &name_id)) { ok = 0; break; }
-                if (!add_occ(&bs, dir_id, name_id, type)) { ok = 0; break; }
+                if (!find_or_add_name(&bs, de->d_name, nlen, &name_id)) {
+                    free(entry_path); ok = 0; break;
+                }
+                if (!add_occ(&bs, dir_id, name_id, type)) {
+                    free(entry_path); ok = 0; break;
+                }
                 if (type == DT_DIR) {
                     uint32_t cid = add_dir(&bs, dir_id, name_id);
-                    if (cid == AF_NONE) { ok = 0; break; }
-                    char *child = NULL;
-                    if (join_path(task.path, de->d_name, &child)) {
-                        if (!task_push(&stack, cid, child)) { free(child); ok = 0; break; }
+                    if (cid == AF_NONE) { free(entry_path); ok = 0; break; }
+                    if (!entry_path && !join_path(task.path, de->d_name, &entry_path)) {
+                        ok = 0; break;
                     }
+                    if (task.depth + 1 >= AF_MAX_DEPTH) {
+                        free(entry_path);
+                        entry_path = NULL;
+                    } else if (!task_push(&stack, cid, entry_path, task.depth + 1,
+                                          frame, child_chain)) {
+                        free(entry_path); ok = 0; break;
+                    }
+                } else {
+                    free(entry_path);
                 }
                 pos += de->d_reclen;
             }
@@ -2901,7 +3503,9 @@ static int build_index(const char *root_in, const char *index_path, int quiet,
     h.name_data_off = name_data_off;
     h.name_data_size = name_data.len;
     h.total_size = total;
-    h.reserved = flags;
+    h.reserved = (uint64_t)flags |
+                 (g_ignore_files ? (uint64_t)AF_F_IGNORE : 0) |
+                 (g_follow_links ? (uint64_t)AF_F_FOLLOW : 0);
     h.root_chk = af_checksum64(root, rl);
     h.block_index_chk = af_checksum64(block_meta, (size_t)block_meta_len);
     h.dirs_chk = af_checksum64(dirs_b.data, dirs_b.len);
@@ -3003,6 +3607,8 @@ done:
     free(bs.dirmeta);
     while (stack.n > 0) free(stack.v[--stack.n].path);
     free(stack.v);
+    ignore_arena_free(&ig_arena);
+    chain_arena_free(&chains);
     free(root);
     return rc;
 }
@@ -3086,7 +3692,7 @@ static int parse_type_arg(const char *v, uint16_t *mask) {
 
 static void usage(FILE *out) {
     fprintf(out,
-        "atfind 0.6.1 — ATLAS constellation file index\n"
+        "atfind 0.7.0 — ATLAS constellation file index\n"
         "\n"
         "Usage:\n"
         "  atfind [OPTIONS] PATTERN\n"
@@ -3108,6 +3714,16 @@ static void usage(FILE *out) {
         "  -l, --limit N         Stop after N matches (0 = unlimited)\n"
         "  -E, --exclude GLOB    Exclude matches (basename glob; '/' matches full path)\n"
         "  -d, --maxdepth N      Stop below depth N (root children are depth 1)\n"
+        "      --size SPEC       Filter by size: [+|-]N[c|k|M|G|T] (direct walk)\n"
+        "      --mtime SPEC      Filter by age: +N older / -N newer, suffix s|m|h|d|w\n"
+        "                        (bare N = days); direct walk\n"
+        "      --perm SPEC       Filter by permission bits: MODE exact, -MODE all,\n"
+        "                        /MODE any (octal; direct walk)\n"
+        "      --ignore          Respect .gitignore/.ignore/.fdignore and skip dotfiles\n"
+        "      --no-ignore       Disable ignore rules (override an --ignore index)\n"
+        "      --hidden          Include dotfiles when --ignore is active\n"
+        "  -L, --follow          Follow symlinked directories (loop-safe; direct walk\n"
+        "                        unless the index was built with --follow)\n"
         "      --no-index        Walk the directory tree directly\n"
         "      --index FILE      Use FILE instead of the default index\n"
         "      --root DIR        Root for direct walks / fallback\n"
@@ -3121,6 +3737,7 @@ static void usage(FILE *out) {
         "  --build, --rebuild    Full rebuild of the index\n"
         "  --refresh             Rebuild incrementally from per-directory mtimes;\n"
         "                        falls back to a full build when no sidecar exists\n"
+        "                        (ignore/follow indexes rebuild fully, keeping filters)\n"
         "\n"
         "Index:\n"
         "  Default index: $ATFIND_INDEX (legacy ATLAS_FIND_INDEX) or\n"
@@ -3164,7 +3781,7 @@ static int status_cmd(const char *index_path, int json) {
         return 1;
     }
     if (json) {
-        printf("{\"node\":\"atfind\",\"format\":%u,\"profile\":\"%s\",\"compressed\":%s,\"present\":true,\"index\":", AF_VERSION, profile_name(ix.flags), (ix.flags != 0) ? "true" : "false");
+        printf("{\"node\":\"atfind\",\"format\":%u,\"profile\":\"%s\",\"compressed\":%s,\"present\":true,\"index\":", AF_VERSION, profile_name(ix.flags), (ix.flags & AF_F_ZSTD_ALL) ? "true" : "false");
         print_json_string(index_path);
         printf(",\"entries\":%" PRIu64 ",\"dirs\":%" PRIu64 ",\"names\":%" PRIu64
                ",\"blocks\":%" PRIu64 ",\"bytes\":%zu,\"generation\":%" PRIu64 ",\"root\":",
@@ -3199,6 +3816,12 @@ int main(int argc, char **argv) {
     int nexcl_args = 0;
     int has_maxdepth = 0;
     uint32_t maxdepth = 0;
+    int has_size = 0, size_op = 0;
+    uint64_t size_val = 0;
+    int has_mtime = 0, mtime_op = 0;
+    int64_t mtime_age = 0;
+    int has_perm = 0, perm_op = 0;
+    uint32_t perm_mode = 0;
     const char *index_path = NULL;
     const char *root_opt = NULL;
     const char *pattern = NULL;
@@ -3282,6 +3905,50 @@ int main(int argc, char **argv) {
             }
             has_maxdepth = 1;
             maxdepth = (uint32_t)n;
+        } else if (!strcmp(a, "--size")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "atfind: --size needs a value like +10k or -1M\n");
+                return 2;
+            }
+            const char *v = argv[++i];
+            if (!parse_size_filter(v, &size_op, &size_val)) {
+                fprintf(stderr, "atfind: invalid --size '%s' (use [+|-]N[c|k|M|G|T])\n", v);
+                return 2;
+            }
+            has_size = 1;
+        } else if (!strcmp(a, "--mtime")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "atfind: --mtime needs a value like +7d or -24h\n");
+                return 2;
+            }
+            const char *v = argv[++i];
+            if (!parse_mtime_filter(v, &mtime_op, &mtime_age)) {
+                fprintf(stderr, "atfind: invalid --mtime '%s' (use +N/-N with s|m|h|d|w)\n", v);
+                return 2;
+            }
+            has_mtime = 1;
+        } else if (!strcmp(a, "--perm")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "atfind: --perm needs an octal mode\n");
+                return 2;
+            }
+            const char *v = argv[++i];
+            if (!parse_perm_filter(v, &perm_op, &perm_mode)) {
+                fprintf(stderr, "atfind: invalid --perm '%s' (octal MODE, -MODE, or /MODE)\n", v);
+                return 2;
+            }
+            has_perm = 1;
+        } else if (!strcmp(a, "--ignore")) {
+            g_ignore_files = 1;
+            g_ignore_explicit = 1;
+        } else if (!strcmp(a, "--no-ignore")) {
+            g_ignore_files = 0;
+            g_ignore_explicit = 1;
+        } else if (!strcmp(a, "--hidden")) {
+            g_include_hidden = 1;
+        } else if (!strcmp(a, "--follow") || !strcmp(a, "-L")) {
+            g_follow_links = 1;
+            g_follow_explicit = 1;
         } else if (!strcmp(a, "--ignore-case") || !strcmp(a, "-i")) {
             icase = 1;
         } else if (!strcmp(a, "--case-sensitive") || !strcmp(a, "-s")) {
@@ -3305,7 +3972,7 @@ int main(int argc, char **argv) {
             usage(stdout);
             return 0;
         } else if (!strcmp(a, "--version") || !strcmp(a, "-v")) {
-            puts("atfind 0.6.1");
+            puts("atfind 0.7.0");
             return 0;
         } else if (!strcmp(a, "--")) {
             for (int j = i + 1; j < argc && npos < 2; j++) pos_args[npos++] = argv[j];
@@ -3380,6 +4047,15 @@ int main(int argc, char **argv) {
     m.type_mask = type_mask;
     m.has_maxdepth = has_maxdepth;
     m.maxdepth = maxdepth;
+    m.has_size = has_size;
+    m.size_op = size_op;
+    m.size_val = size_val;
+    m.has_mtime = has_mtime;
+    m.mtime_op = mtime_op;
+    m.mtime_age = mtime_age;
+    m.has_perm = has_perm;
+    m.perm_op = perm_op;
+    m.perm_mode = perm_mode;
     Emit e;
     memset(&e, 0, sizeof e);
     e.count_only = count_only;
@@ -3387,7 +4063,24 @@ int main(int argc, char **argv) {
     e.null_out = null_out;
     e.limit = limit;
 
+    int meta_filters = matcher_has_meta(&m);
+    uint32_t idx_flags = 0;
+    int have_idx_flags = 0;
     if (!no_index) {
+        AfIndex tix;
+        if (index_open(index_path, &tix)) {
+            idx_flags = tix.flags;
+            have_idx_flags = 1;
+            index_close(&tix);
+        }
+    }
+    int idx_ignore = have_idx_flags && (idx_flags & AF_F_IGNORE);
+    int idx_follow = have_idx_flags && (idx_flags & AF_F_FOLLOW);
+    int force_walk = meta_filters || g_ignore_files ||
+                     (g_include_hidden && idx_ignore) ||
+                     (g_ignore_explicit && !g_ignore_files && idx_ignore) ||
+                     (g_follow_links && !idx_follow);
+    if (!no_index && !force_walk) {
         int r = query_index(index_path, &m, &e);
         if (r == 0 || r == 1) {
             free(e.pathbuf);
@@ -3413,8 +4106,22 @@ int main(int argc, char **argv) {
     }
     if (!root) root = getenv("HOME");
     if (!root) root = ".";
-    if (!no_index && af_verbose)
-        fprintf(stderr, "atfind: no valid index, walking %s directly\n", root);
+    /* When walking, carry over index build-time filters unless overridden on CLI. */
+    if (force_walk && !no_index) {
+        if (idx_ignore && !g_ignore_explicit) g_ignore_files = 1;
+        if (idx_follow && !g_follow_explicit) g_follow_links = 1;
+    }
+    if (!no_index && af_verbose) {
+        if (force_walk) {
+            fprintf(stderr, "atfind: %s, walking %s directly\n",
+                    meta_filters ? "metadata filters require filesystem metadata" :
+                    (g_ignore_files || (g_ignore_explicit && idx_ignore)) ?
+                        "--ignore applies to filesystem traversal" :
+                    "--follow requested on a non-follow index", root);
+        } else {
+            fprintf(stderr, "atfind: no valid index, walking %s directly\n", root);
+        }
+    }
     int wrc = direct_walk(root, &m, &e);
     free(e.pathbuf);
     matcher_free(&m);
